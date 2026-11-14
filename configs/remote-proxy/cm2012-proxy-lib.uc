@@ -283,4 +283,4 @@ function worker_command(line,action,token) {
  let args=split(line||'',sprintf('%c',0)), offset=member(['/bin/sh','/bin/ash'],args[0])?1:0;
  return length(args)==offset+4 && args[offset]=='/usr/libexec/cm2012-proxy' && args[offset+1]==action && args[offset+2]==token && args[offset+3]=='';
 }
-return {request,https,rule_text,github_rule_api,compile,policy,firewall,guard,worker_command};
+return {request,https,rule_text,github_rule_api,compile,environment,policy,firewall,guard,worker_command};

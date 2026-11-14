@@ -98,4 +98,38 @@ for(let defer in [false,true]) {
  if(many_io.exists('/etc/cm2012-proxy/update-undo') || many_service.status().state!='active')die('Native update recovery failed');
 }
 print('CM2012_PROXY_NATIVE_RECOVERY_OK\n');
+
+let boot_io=service_io(raw), boot_service=factory.create(boot_io,lib);
+let boot_apply=boot_service.apply({enabled:'1',expected_revision:'0'});
+if(boot_service.transaction(boot_apply.token).error || !boot_service.confirm({token:boot_apply.token}).confirmed)
+ die('Native late-LAN setup failed');
+let saved=boot_io.read('/etc/cm2012-proxy/active.json');
+let lan_ready=false, dns_ready=false, restarts=0, updates=[];
+boot_io.env=function(){
+ if(!lan_ready)die('LAN unavailable');
+ return json(sprintf('%J',env));
+};
+boot_io.health=function(wait){return dns_ready;};
+boot_io.run=function(args){
+ if(args[0]=='/etc/init.d/cm2012-mihomo' && args[1]=='restart') {
+  if(!lan_ready)die('Core restarted before LAN');
+  restarts++;
+  dns_ready=true;
+ }
+ return true;
+};
+boot_io.spawn=function(action,token){if(action=='update')push(updates,token);return true;};
+boot_io.fetch=function(url,work){die('Native recovery attempted a download');};
+if(boot_service.recover().error)die('Native boot cleanup failed');
+for(let t in [14,19,24,29]) {boot_io.clock.now=t;boot_service.guard();}
+if(length(updates) || boot_service.status().routing_ready)die('Native early recovery captured traffic');
+lan_ready=true;
+boot_io.clock.now=34;boot_service.guard();
+if(length(updates)!=1 || boot_service.status().routing_ready)die('Native guard did not queue late-LAN recovery');
+boot_io.clock.now=39;boot_service.guard();
+if(length(updates)!=1 || !boot_service.status().updating)die('Native guard cancelled or duplicated recovery');
+if(!boot_service.update(updates[0]).updated || !boot_service.status().routing_ready ||
+   restarts!=1 || boot_io.read('/etc/cm2012-proxy/active.json')!=saved)
+ die('Native late-LAN recovery failed');
+print('CM2012_LATE_LAN_NATIVE_OK\n');
 print('CM2012_PROXY_NATIVE_SERVICE_OK\n');

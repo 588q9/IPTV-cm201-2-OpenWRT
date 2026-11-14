@@ -2,6 +2,7 @@
 // OS side effects are supplied by the native adapter; this state machine also runs in CI.
 function create(io,lib) {
  const root='/etc/cm2012-proxy', journal='/etc/cm2012-proxy-transaction', state='/tmp/cm2012-proxy', lock='/tmp/cm2012-wifi/apply.lock', updating=state+'/update', undo=root+'/update-undo';
+ const reconcile_failure=state+'/last-reconcile-failure';
  function data(path,fallback) { try {return json(io.read(path) || 'null') || fallback;} catch(e) {return fallback;} }
  function setstate(value,error) {io.write(state+'/status',sprintf('%J',{state:value,error:error || ''}));}
  function stage(value) {io.write(state+'/stage',value);}
@@ -71,6 +72,10 @@ function create(io,lib) {
   }
   discard_update_undo(owner);return {recovered:true};
  }
+ function clear_update(failed) {
+  if(failed && io.read(updating+'/mode')=='reconcile')io.write(reconcile_failure,''+io.now());
+  io.remove_tree(updating);
+ }
  function cancel_update(restart) {
   let token=io.read(updating+'/token')||io.read(updating+'/cancelled-token');if(!token)return {};
   // Invalidate before stopping; no delayed spawn can become a writer afterwards.
@@ -78,7 +83,7 @@ function create(io,lib) {
   if(io.stop_worker('update',token)!==true)die('Update worker still running');
   release(token);
   let result=recover_update(token,restart);
-  io.remove_tree(updating);return result;
+  clear_update(true);return result;
  }
  function backup() {
   let files=['/etc/config/cm2012_proxy',root+'/active.json',root+'/subscription.json',root+'/environment.json'];
@@ -126,9 +131,9 @@ function create(io,lib) {
   for(let i=length(manifest)-1;i>=0;i--) {let a=manifest[i];a[3]='del';io.run(a);}
   io.remove(root+'/routes.json');io.firewall({});if(reload!=false)cmd(['/sbin/fw3','reload']);io.remove(state+'/routing');
  }
- function install() {
+ function install(env) {
   if(busy()) die('Network transaction pending');
-  let env=io.env(), plan=lib.policy(env,io.capture(['ip','-4','rule','show']),io.capture(['ip','-4','route','show','table','2022']));
+  let plan=lib.policy(env,io.capture(['ip','-4','rule','show']),io.capture(['ip','-4','route','show','table','2022']));
   io.firewall(lib.firewall(env));cmd(['/sbin/fw3','reload']);
   // Persist intentions before mutation so an abrupt reboot is recoverable.
   io.write(root+'/routes.json',sprintf('%J',plan));io.sync();
@@ -186,7 +191,7 @@ function create(io,lib) {
   function check() {if(token && !alive(token))die('Transaction expired');if(update_token && !update_alive(update_token))die('Update cancelled');if(recovery_check)recovery_check();}
   mutation(function(){check();stage('start');io.remove(state+'/external-health');io.remove(state+'/local-ready');withdraw();cmd(['/etc/init.d/cm2012-mihomo','restart']);});
   if(!io.health(true))die('Core is not ready');
-  mutation(function(){check();stage('routes');install();io.write(state+'/failures','0');setstate('active');});
+  mutation(function(){check();stage('routes');install(io.env());io.write(state+'/failures','0');setstate('active');});
  };
  function rollback_internal(restart,cancel) {return decided(function(){return rollback_body(restart,cancel);});}
  rollback_body=function(restart,cancel) {
@@ -256,11 +261,6 @@ function create(io,lib) {
   try {withdraw(false);return {};}catch(e){return {error:'代理规则恢复失败。'};}
  }
  suspend=function() {try {withdraw();setstate(io.config().enabled=='1'?'degraded':'disabled');return {};}catch(e){return {error:'撤销代理接管失败。'};}};
- function reconcile() {
-  if(busy() || io.exists(journal))return suspend();
-  if(io.config().enabled!='1')return suspend();
-  return update_subscription({expected_revision:io.config().revision||'0',reconcile:true});
- }
  function disable(a) {
   let before=io.config();if(a.expected_revision!=null && a.expected_revision!=(before.revision||'0'))return {error:'配置版本已变化。'};
   cancel_update(false);
@@ -290,20 +290,51 @@ function create(io,lib) {
    release();
    if(!io.spawn('update',token)) {cancel_update();return {error:'无法启动订阅更新。'};}
    return {updating:true,token};
-  }catch(e){release();if(io.read(updating+'/token')==token)io.remove_tree(updating);return {error:'无法准备订阅更新。'};}
+  }catch(e){release();if(io.read(updating+'/token')==token)clear_update(true);return {error:'无法准备订阅更新。'};}
+ }
+ function reconcile() {
+  if(busy() || io.exists(journal))return suspend();
+  let config=io.config();
+  if(config.enabled!='1')return suspend();
+  return update_subscription({expected_revision:config.revision||'0',reconcile:true});
+ }
+ function retry_reconcile() {
+  if(io.exists(journal) || io.exists(updating) || io.exists(undo) || !io.exists(root+'/active.json'))return;
+  let now=io.now(), last=io.read(reconcile_failure);
+  if(last!=null && now-int(last)<60)return;
+  try {lib.environment(io.env());}catch(error){return;}
+  return reconcile();
  }
  function update(token) {
   if(!update_alive(token))return {error:'订阅更新已取消。'};
   let previous=io.read(root+'/active.json'), subscription=io.read(root+'/subscription.json'), environment=io.read(root+'/environment.json'), published=false,locked=false;
   function check() {if(!update_alive(token))die('Update cancelled');}
   try {
-   let mode=io.read(updating+'/mode'), active=data(root+'/active.json',{}), env=io.env();
-   if(mode=='reconcile' && active['external-controller-tls']==env.lan_ip+':9091' && environment==sprintf('%J',env)) {
-    // Route restoration never needs a remote provider download.
+   let mode=io.read(updating+'/mode'), active=data(root+'/active.json',{}), env=io.env(), current_environment=sprintf('%J',env);
+   if(mode=='reconcile')lib.environment(env);
+   if(mode=='reconcile' && active['external-controller-tls']==env.lan_ip+':9091' && environment==current_environment) {
     check();
     // A core started before LAN readiness may have failed to bind its listeners.
-    if(!io.health(false)) {check();cmd(['/etc/init.d/cm2012-mihomo','restart']);}
-    if(!io.health(true))die('Core unavailable');check();withdraw();install();setstate('active');
+    if(!io.health(false)) {
+     mutation(function(){
+      check();
+      io.remove(state+'/external-health');
+      cmd(['/etc/init.d/cm2012-mihomo','restart']);
+     });
+    }
+    if(!io.health(true))die('Core unavailable');
+    mutation(function(){
+     check();
+     if(!acquire(token))die('Configuration busy');
+     locked=true;
+     check();
+     if(current_environment!=sprintf('%J',io.env()))die('LAN changed');
+     withdraw();
+     try {install(env);}catch(error){withdraw();die(error?.message||'Route restoration failed');}
+     io.write(state+'/failures','0');
+     setstate('active');
+     release(token);locked=false;
+    });
    } else {
     let value=candidate(check,updating);check();
     mutation(function(){check();if(!io.mkdir(undo))die('Undo record unavailable');
@@ -320,7 +351,7 @@ function create(io,lib) {
     if(io.config().enabled=='1')start_checked(null,token);
     check();io.write(root+'/last-update',''+io.now());
    }
-   return mutation(function(){check();discard_update_undo(token);io.remove_tree(updating);io.remove(state+'/update-error');stage('idle');return {updated:true};});
+   return mutation(function(){check();discard_update_undo(token);clear_update(false);io.remove(state+'/update-error');stage('idle');return {updated:true};});
   }catch(e){
    if(locked)release(token);
    return decided(function(){
@@ -332,12 +363,12 @@ function create(io,lib) {
      try {
       let recovery=recover_update(token,true);
       if(recovery.deferred) {
-       let reason='旧配置文件已恢复，等待网络就绪后恢复服务。';io.remove_tree(updating);io.write(state+'/update-error',reason);return {error:reason};
+       let reason='旧配置文件已恢复，等待网络就绪后恢复服务。';clear_update(true);io.write(state+'/update-error',reason);return {error:reason};
       }
      }
      catch(error){let reason='恢复未完成，备份已保留，守卫将重试。';io.write(state+'/update-error',reason);setstate('failed',reason);return {error:reason};}
     } else if(io.read(undo+'/token')==token)discard_update_undo(token);
-    io.remove_tree(updating);io.write(state+'/update-error',message+' 现有配置已保留。');stage('idle');
+    clear_update(true);io.write(state+'/update-error',message+' 现有配置已保留。');stage('idle');
     return {error:message};
    });
   }
@@ -387,9 +418,20 @@ function create(io,lib) {
   }
   let n=lib.guard(int(io.read(state+'/failures')||'0'),io.health(false));io.write(state+'/failures',''+n);
   io.write(state+'/local-ready',n==0?'1':'0');
-  if(n>=3){cancel_update(false);suspend();setstate('degraded','核心、TUN、API 或 DNS 异常，已恢复直连。');return;}
-  if(n==0 && !io.exists(state+'/routing') && !io.exists(journal)) {reconcile();return;}
-  if(n==0 && io.exists(state+'/routing') && !io.exists(journal) && !io.exists(updating) && !io.exists(undo))external_check();
+  let routing=io.exists(state+'/routing');
+  if(n>=3) {
+   // Give an existing reconcile worker time to start and verify a core while traffic is direct.
+   if(!routing && io.read(updating+'/mode')=='reconcile' && io.exists(root+'/active.json'))return;
+   cancel_update(false);
+   if(routing || io.exists(root+'/routes.json') || n==3 || data(state+'/status',{}).state!='degraded') {
+    let direct=suspend();
+    if(direct.error)return direct;
+    setstate('degraded','核心、TUN、API 或 DNS 异常，已恢复直连。');
+   }
+   return retry_reconcile();
+  }
+  if(n==0 && !routing && !io.exists(journal))return retry_reconcile();
+  if(n==0 && routing && !io.exists(journal) && !io.exists(updating) && !io.exists(undo))external_check();
   let last=int(io.read(root+'/last-update')||'0');if(last>io.now())last=0;
   if(!io.exists(journal) && !io.exists(updating) && io.now()-last>=86400 && io.now()-int(io.read(state+'/last-update-attempt')||'-900')>=900)update_subscription({expected_revision:io.config().revision||'0'});
  }

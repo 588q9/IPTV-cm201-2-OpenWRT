@@ -347,7 +347,11 @@ function nativeAdapter(){
  const nativeFile=path.join(__dirname,'../../configs/remote-proxy/cm2012-proxy-native.uc');
  const source=fs.readFileSync(nativeFile,'utf8').replace(/^import .*;\r?$/mg,'').replace(/\b0([0-7]{3})\b/g,'0o$1').replace(/for\(let (\w+) in /g,'for(let $1 of ');
  const native=new Function('readfile','open','mkdir','chmod','popen','lsdir','stat','unlink','rmdir','rename','lstat','cursor','connect','loadfile','system','replace','trim','type','length','match','split','index','int','push','join','json','sprintf','keys','die',source)(
-  p=>files[p]??null,(p)=>({write:v=>{files[p]=v;return v.length;},close:()=>true}),p=>{if(dirs.has(p))return false;dirs.add(p);return true;},()=>true,()=>{throw Error('unexpected popen')},
+  p=>files[p]??null,(p)=>({write:v=>{files[p]=v;return v.length;},close:()=>true}),p=>{if(dirs.has(p))return false;dirs.add(p);return true;},()=>true,s=>{
+   commands.push(s);
+   if (!controls.dnsReply || !s.includes("'drill'")) throw Error('unexpected popen');
+   return {read:()=>controls.dnsReply(s),close:()=>0};
+  },
   p=>[...new Set(Object.keys(files).filter(k=>k.startsWith(p+'/')).map(k=>k.slice(p.length+1).split('/')[0]))],p=>files[p]!=null?{type:'file',size:files[p].length}:dirs.has(p)?{type:'directory'}:null,
   p=>{delete files[p];return true;},p=>{dirs.delete(p);return true;},(a,b)=>{files[b]=files[a];delete files[a];return true;},p=>files[p]!=null?{type:'file'}:null,()=>{},()=>{},
   p=>()=>p.endsWith('lib.uc')?lib:{create:io=>io},s=>{commands.push(s);if(controls.killExits && s.includes("'kill' '-KILL'"))for(const key of Object.keys(files))if(key.startsWith('/proc/123/'))delete files[key];return 0;},(s,r,v)=>s.replace(r,v),s=>s.trim(),
@@ -380,16 +384,157 @@ assert.ok(parallelHealth.commands.some(s=>s.includes("'cm2012-proxy-fetch'") || 
 assert.equal(parallelHealth.commands.some(s=>s.includes("'curl'")),false,'periodic health checks must not drain /dev/random through system curl initialization');
 assert.equal(parallelHealth.commands.some(s=>s.includes(env.secret)),false,'Bearer secrets never enter process arguments');
 console.log('PROXY_NATIVE_WORKER_OK');
-// A LAN can become ready after the core's first boot-time bind attempt failed.
-// Reconciliation must restart its listeners even when the IP/DNS values match.
-const lateLan=activeService();lateLan.svc.suspend();lateLan.io.healthy=false;
-const lateLanRun=lateLan.io.run;
-lateLan.io.run=a=>{if(a[0]==='/etc/init.d/cm2012-mihomo' && a[1]==='restart')lateLan.io.healthy=true;return lateLanRun(a);};
-const lateLanUpdate=lateLan.svc.reconcile();
-assert.equal(lateLanUpdate.updating,true);
-assert.equal(lateLan.svc.update(lateLanUpdate.token).error,undefined,'late LAN readiness must recover the core listeners');
+// After boot only the persisted proxy configuration remains. The guard must
+// start recovery when LAN appears, even though the existing core is unhealthy.
+function bootedProxy() {
+ const {io,svc}=activeService();
+ for (const path of Object.keys(io.files)) if (path.startsWith('/tmp/cm2012-proxy/')) delete io.files[path];
+ assert.equal(svc.recover().error,undefined);
+ io.healthy=false;
+ io.commands.length=0;
+ let clock=14, lanReady=false, bootstrapReady=true, downloads=0;
+ const queued=[],saved=io.read('/etc/cm2012-proxy/active.json');
+ io.now=()=>clock;
+ io.env=()=>{
+  if(!lanReady)throw Error('LAN unavailable');
+  return {...env,bootstrap:bootstrapReady?env.bootstrap:[]};
+ };
+ io.spawn=(action,token)=>{assert.equal(action,'update');queued.push(token);return true;};
+ io.fetch=()=>{downloads++;throw Error('recovery must use the saved configuration');};
+ return {
+  io,svc,queued,saved,get downloads(){return downloads;},
+  at:(time,ready=true,uplink=true)=>{clock=time;lanReady=ready;bootstrapReady=uplink;},
+ };
+}
+const lateLan=bootedProxy();
+for (const time of [14,19,24,29]) {
+ lateLan.at(time,false);
+ lateLan.svc.guard();
+}
+assert.deepEqual(lateLan.queued,[]);
+lateLan.at(34);
+lateLan.svc.guard();
+assert.equal(lateLan.queued.length,1,'LAN readiness must trigger recovery without a manual reconcile');
+assert.equal(lateLan.svc.status().routing_ready,false);
+lateLan.io.health=wait=>{
+ if(!wait)return false;
+ lateLan.at(39);
+ lateLan.svc.guard();
+ assert.equal(lateLan.svc.status().updating,true,'the guard must leave its recovery worker running');
+ assert.equal(lateLan.svc.status().routing_ready,false,'routing stays direct until the core passes its probes');
+ assert.equal(lateLan.io.exists('/tmp/cm2012-wifi/apply.lock'),false,'health probes must not hold the network writer lock');
+ return true;
+};
+assert.equal(lateLan.svc.update(lateLan.queued[0]).updated,true);
+assert.equal(lateLan.io.commands.filter(a=>a[0]==='/etc/init.d/cm2012-mihomo' && a[1]==='restart').length,1);
+assert.equal(lateLan.io.read('/etc/cm2012-proxy/active.json'),lateLan.saved);
 assert.equal(lateLan.svc.status().routing_ready,true);
+assert.equal(lateLan.downloads,0);
+assert.equal(lateLan.queued.length,1);
+
+const slowUplink=bootedProxy();
+for (const time of [34,39,44]) {
+ slowUplink.at(time,true,false);
+ slowUplink.svc.guard();
+}
+assert.equal(slowUplink.queued.length,0,'LAN readiness alone must not start recovery without usable uplink DNS');
+slowUplink.at(49);
+slowUplink.svc.guard();
+assert.equal(slowUplink.queued.length,1);
+slowUplink.at(50,true,false);
+assert.ok(slowUplink.svc.update(slowUplink.queued[0]).error);
+assert.equal(slowUplink.downloads,0,'the worker must recheck uplink readiness before attempting a download');
+assert.equal(slowUplink.svc.status().routing_ready,false);
+
+const retryBoot=bootedProxy();
+retryBoot.at(34);
+const lock='/tmp/cm2012-wifi/apply.lock';
+retryBoot.io.dirs.add(lock);
+for (const time of [34,39,44]) {
+ retryBoot.at(time);
+ retryBoot.svc.guard();
+}
+assert.equal(retryBoot.queued.length,0,'the network writer excludes boot recovery');
+retryBoot.io.dirs.delete(lock);
+retryBoot.svc.guard();
+assert.equal(retryBoot.queued.length,1);
+retryBoot.io.health=wait=>{
+ if(wait)retryBoot.at(110);
+ return false;
+};
+assert.ok(retryBoot.svc.update(retryBoot.queued[0]).error);
+assert.equal(retryBoot.svc.status().routing_ready,false);
+assert.equal(retryBoot.svc.status().updating,false);
+for (const time of [115,140,169]) {
+ retryBoot.at(time);
+ retryBoot.svc.guard();
+}
+assert.equal(retryBoot.queued.length,1,'recovery must wait 60 seconds after a slow failure');
+retryBoot.at(170);
+retryBoot.svc.guard();
+assert.equal(retryBoot.queued.length,2);
+retryBoot.io.health=wait=>{
+ if(!wait)return false;
+ retryBoot.io.dirs.add('/tmp/cm2012-wifi/pending');
+ return true;
+};
+assert.ok(retryBoot.svc.update(retryBoot.queued[1]).error,'a network transaction started during health checks must block route restoration');
+assert.equal(retryBoot.svc.status().routing_ready,false);
+assert.equal(retryBoot.io.exists(lock),false);
+retryBoot.io.dirs.delete('/tmp/cm2012-wifi/pending');
+retryBoot.at(230);
+retryBoot.svc.guard();
+assert.equal(retryBoot.queued.length,3);
+retryBoot.io.health=wait=>{
+ if(!wait)return false;
+ retryBoot.io.env=()=>({...env,lan_ip:'192.168.50.2'});
+ return true;
+};
+assert.ok(retryBoot.svc.update(retryBoot.queued[2]).error,'routes must match the LAN address verified by the core');
+assert.equal(retryBoot.svc.status().routing_ready,false);
+assert.equal(retryBoot.io.exists(lock),false);
+
+const timedOutBoot=bootedProxy();
+for (const time of [34,39,44]) {
+ timedOutBoot.at(time);
+ timedOutBoot.svc.guard();
+}
+assert.equal(timedOutBoot.queued.length,1);
+timedOutBoot.at(344);
+timedOutBoot.svc.guard();
+assert.equal(timedOutBoot.svc.status().updating,false);
+timedOutBoot.at(403);
+timedOutBoot.svc.guard();
+assert.equal(timedOutBoot.queued.length,1,'recovery must wait 60 seconds after a worker timeout');
+timedOutBoot.at(404);
+timedOutBoot.svc.guard();
+assert.equal(timedOutBoot.queued.length,2);
+
+const failedRoutes=bootedProxy();
+failedRoutes.at(34);
+failedRoutes.svc.guard();
+failedRoutes.io.health=wait=>wait;
+const runRoutes=failedRoutes.io.run;
+failedRoutes.io.run=command=>{
+ if(command[2]==='rule' && command[3]==='add')return false;
+ return runRoutes(command);
+};
+assert.ok(failedRoutes.svc.update(failedRoutes.queued[0]).error);
+assert.equal(failedRoutes.svc.status().routing_ready,false);
+assert.equal(failedRoutes.io.exists('/etc/cm2012-proxy/routes.json'),false,'failed route publication must undo its exact changes');
+assert.ok(!Object.values(failedRoutes.io.fw).some(section=>section.cm2012_proxy==='1'));
+assert.equal(failedRoutes.io.exists(lock),false);
 console.log('PROXY_LATE_LAN_RECOVERY_OK');
+const dnsMarker='\ncm2012-proxy-health.invalid.\t60\tIN\tA\t198.18.0.1\n';
+let udpReady=true,tcpReady=false;
+parallelHealth.controls.dnsReply=command=>(command.includes("'-t'")?tcpReady:udpReady)?dnsMarker:'';
+assert.equal(parallelHealth.native.health(false),false,'UDP alone cannot authorize DNS interception');
+tcpReady=true;
+udpReady=false;
+assert.equal(parallelHealth.native.health(false),false,'TCP alone cannot authorize DNS interception');
+udpReady=true;
+assert.equal(parallelHealth.native.health(true),true);
+assert.ok(parallelHealth.commands.some(command=>command.includes("'drill' '-t'")));
 // Saving a private subscription is independent of enabling traffic capture.
 const saveOnly=os(),saveOnlySvc=factory.create(saveOnly,lib),privateUrl='https://private.example/sub?token=never-display';
 assert.equal(typeof saveOnlySvc.save_subscription,'function','saving a subscription must not require an enable transaction');

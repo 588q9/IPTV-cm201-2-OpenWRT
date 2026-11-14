@@ -209,7 +209,14 @@ function health(wait) {
   let address=split(active.dns?.listen||'',':')[0];if(!match(address,/^[0-9.]+$/))return false;
   let ok=stat('/sys/class/net/mihomo0') && run(['pidof','mihomo']) && run(['timeout','3','/usr/libexec/cm2012-proxy-fetch','health']);
   if(ok) {
-   try {let answer=capture(['timeout','2','drill','-p','1053','@'+address,'cm2012-proxy-health.invalid','A']);if(match(answer,/198\.18\.0\.1/))return true;}catch(error){}
+   try {
+    let ready=true;
+    for(let transport in ['-u','-t']) {
+     let answer=capture(['timeout','2','drill',transport,'-p','1053','@'+address,'cm2012-proxy-health.invalid','A']);
+     if(!match(answer,/\ncm2012-proxy-health\.invalid\.[ \t]+[0-9]+[ \t]+IN[ \t]+A[ \t]+198\.18\.0\.1([ \t\r]*\n|$)/)) {ready=false;break;}
+    }
+    if(ready)return true;
+   }catch(error){}
   }
   if(tries>0)run(['sleep','1']);
  }
