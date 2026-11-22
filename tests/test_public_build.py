@@ -167,6 +167,8 @@ class BuildTests(unittest.TestCase):
                     'usr/libexec/cm2012-net-probe', 'usr/libexec/cm2012-serial-transfer',
                     'etc/init.d/firewall', 'etc/init.d/sysntpd',
                     'usr/libexec/cm2012-network', 'etc/init.d/cm2012-network-guard',
+                    'usr/sbin/odhcp6c', 'usr/sbin/odhcpd', 'lib/netifd/dhcpv6.script',
+                    'lib/netifd/proto/dhcpv6.sh',
                     'lib/libc.so', 'lib/libgcc_s.so.1')}
         entries.update({'etc/config/cm2012': Entry(stat.S_IFREG | 0o600, b'config'),
             'usr/share/rpcd/ucode/cm2012': Entry(stat.S_IFREG | 0o644, b'rpc'),
@@ -199,7 +201,8 @@ class BuildTests(unittest.TestCase):
         incomplete.pop('sbin/fw3')
         with self.assertRaises(ValueError):
             module.validate_root(incomplete)
-        for required in ('sbin/netifd','usr/libexec/cm2012/netifd','usr/lib/cm2012-netlink-compat.so','usr/bin/setsid'):
+        for required in ('sbin/netifd','usr/libexec/cm2012/netifd','usr/lib/cm2012-netlink-compat.so','usr/bin/setsid',
+                         'usr/sbin/odhcp6c','usr/sbin/odhcpd','lib/netifd/proto/dhcpv6.sh','lib/netifd/dhcpv6.script'):
             incomplete = dict(entries)
             incomplete.pop(required)
             with self.subTest(required=required), self.assertRaises(ValueError):

@@ -34,6 +34,22 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("option limit '51'", dhcp)
         self.assertIn("option resolvfile '/tmp/resolv.conf.d/resolv.conf.auto'", dhcp)
 
+    def test_ipv6_defaults_and_seed_runtime(self):
+        files = self.module().configuration({'ssid': 'public', 'ap_password': 'secret123'})
+        self.assertIn("option ipv6_mode 'off'", files['etc/config/cm2012'].decode())
+        network = files['etc/config/network'].decode()
+        for parent in ('wan', 'wwan'):
+            child = network.split(f"config interface '{parent}6'\n", 1)[1].split('\nconfig ', 1)[0]
+            for option, value in (('device', '@' + parent), ('proto', 'dhcpv6'),
+                                  ('auto', '0'), ('delegate', '0'), ('cm2012_ipv6', '1')):
+                self.assertIn(f"option {option} '{value}'", child)
+        firewall = files['etc/config/firewall'].decode()
+        for section in firewall.split('config forwarding')[1:]:
+            self.assertIn("option family 'ipv4'", section.split('\nconfig ', 1)[0])
+        dhcp = files['etc/config/dhcp'].decode()
+        self.assertIn("option ra 'disabled'", dhcp)
+        self.assertIn("option dhcpv6 'disabled'", dhcp)
+
     def test_uci_values_cannot_inject_sections(self):
         module = self.module()
         for value in ('bad\nconfig wifi evil', 'bad\rvalue', 'bad\x00value'):

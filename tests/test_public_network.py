@@ -10,6 +10,94 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NetworkTests(unittest.TestCase):
+    def test_ipv6_activates_only_for_the_ready_owned_parent_with_a_firewall_gate(self):
+        shell = shutil.which('sh')
+        if not shell:
+            self.skipTest('POSIX sh unavailable')
+        source = (ROOT/'configs/templates/cm2012-wifi').read_text(encoding='utf-8')
+        functions = source.partition('\n# IPv6 uplink lifecycle\n')[2].partition('\nhost_pid=')[0]
+        script = '''
+set -e
+state=$1
+uplink=wifi
+eth_role=lan
+ipv6_mode=uplink
+ipv6_active=''
+gate=1
+owner=1
+result=true
+uci() {
+ case "$3" in
+  network.wwan6.cm2012_ipv6) [ "$owner" = 1 ] && echo 1;;
+  network.wwan6.proto) echo dhcpv6;;
+  network.wwan6.device) echo @wwan;;
+  network.wwan6.auto|network.wwan6.delegate) echo 0;;
+  *) return 1;;
+ esac
+}
+ubus() {
+ case "$*" in
+  *'network.interface.wwan status') printf '{"up":%s,"l3_device":"wlan0"}' "$result";;
+  *'network.interface.wwan6 status') [ -f "$state/child" ] && printf '{"autostart":true}' || printf '{"autostart":false}';;
+  *'network.interface.wwan6 up'|*'network.interface.wwan6 down')
+   printf '%s\\n' "$4 $5" >>"$state/calls"
+   if [ "$5" = up ]; then touch "$state/child"; else rm -f "$state/child"; fi;;
+  *) return 1;;
+ esac
+}
+jsonfilter() { case "$4" in
+ '@.up') printf '%s' "$result";;
+ '@.autostart') case "$2" in *'true'*) echo true;; *) echo false;; esac;;
+ *) printf 'wlan0';;
+esac; }
+ip6tables() {
+ case "$*" in
+  *'-C INPUT'*'!fw3:'*) [ "$gate" = 1 ];;
+  *'-C FORWARD -i br-lan -o wlan0'*) [ -f "$state/guard" ];;
+  *'-I FORWARD -i br-lan -o wlan0'*) touch "$state/guard"; echo 'block br-lan wlan0' >>"$state/calls";;
+  *'-D FORWARD -i br-lan -o wlan0'*) rm "$state/guard";;
+  *'-C INPUT -i wlan0 -p tcp'*) [ -f "$state/input-tcp" ];;
+  *'-I INPUT -i wlan0 -p tcp'*) touch "$state/input-tcp"; echo 'block wan tcp' >>"$state/calls";;
+  *'-D INPUT -i wlan0 -p tcp'*) rm "$state/input-tcp";;
+  *'-C INPUT -i wlan0 -p udp'*) [ -f "$state/input-udp" ];;
+  *'-I INPUT -i wlan0 -p udp ! --dport 546'*) touch "$state/input-udp"; echo 'block wan udp' >>"$state/calls";;
+  *'-D INPUT -i wlan0 -p udp'*) rm "$state/input-udp";;
+  *) return 1;;
+ esac
+}
+ip() {
+ if [ -e "$state/live-address" ]; then echo '2: wlan0    inet6 2001:db8::2/64 scope global'; fi
+}
+'''+functions+'''
+gate=0
+ipv6_sync
+[ ! -f "$state/calls" ]
+gate=1
+ipv6_sync
+ipv6_sync
+rm "$state/child"
+ipv6_sync
+result=false
+touch "$state/live-address"
+ipv6_sync
+[ -f "$state/input-tcp" ] && [ -f "$state/input-udp" ] && [ -f "$state/guard" ] || exit 9
+rm "$state/live-address"
+ipv6_sync
+[ ! -f "$state/input-tcp" ] && [ ! -f "$state/input-udp" ] && [ ! -f "$state/guard" ] || exit 9
+result=true
+owner=0
+ipv6_sync
+cat "$state/calls"
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root/'test.sh'
+            path.write_text(script, encoding='utf-8', newline='\n')
+            result = subprocess.run([shell, str(path), folder], capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [b'block br-lan wlan0', b'block wan tcp', b'block wan udp',
+                b'network.interface.wwan6 up', b'network.interface.wwan6 up', b'network.interface.wwan6 down'])
+
     def test_rollback_cancels_delayed_service_descendants(self):
         if os.name == 'nt':
             self.skipTest('Linux process sessions unavailable; run fixture natively on box')

@@ -46,6 +46,38 @@ function route_status(c,b) {
  }
  return result;
 }
+function ip_output(args) {
+ let f = popen('/sbin/ip ' + args + ' 2>/dev/null');
+ if (!f) return '';
+ let value = f.read('all');
+ f.close();
+ return value || '';
+}
+function kernel_routed(device,address,gateway) {
+ // Only a project device and validated IPv6 literals reach this function.
+ let ready = false;
+ for (let line in split(ip_output('-o -6 addr show dev ' + device + ' scope global'),'\n')) {
+  let addr = match(line,/ inet6 ([a-f0-9:]+)\//i);
+  if (addr && addr[1] == address && !match(line,/ (tentative|deprecated|dadfailed)( |$)/)) ready = true;
+ }
+ if (!ready) return false;
+ let route = ip_output('-6 route get 2000::1 from ' + address);
+ let via = match(route,/ via ([a-f0-9:]+) +dev ([a-z0-9_-]+)( |\n|$)/i);
+ return via && via[1] == gateway && via[2] == device;
+}
+function ipv6_status(c,b) {
+ let mode = network.ipv6_mode(c);
+ let selection = network.ipv6_selection(mode,c.get('cm2012','settings','uplink') || 'ethernet',
+  c.get('cm2012','settings','eth_role') || 'wan');
+ let parent = {}, child = {};
+ if (mode == 'uplink' && selection.child) {
+  selection.owned = c.get('network',selection.child,'cm2012_ipv6') == '1';
+  selection.blocked = readfile('/tmp/cm2012-wifi/ipv6.blocked') != null;
+  parent = b.call('network.interface.' + selection.parent,'status',{}) || {};
+  child = b.call('network.interface.' + selection.child,'status',{}) || {};
+ }
+ return network.ipv6_status(selection,parent,child,kernel_routed);
+}
 return { cm2012: {
  status: { call: function() {
   let c = cursor(), b = connect();
@@ -68,6 +100,7 @@ return { cm2012: {
    lan: b.call('network.interface.lan','status',{}) || {},
    bridge_members: lsdir('/sys/class/net/br-lan/brif') || [],
    route_status: route_status(c,b),
+   ipv6: ipv6_status(c,b),
    wireless: b.call('network.interface.wwan', 'status', {}) || {}, sta,
    pending: !!readfile(pending + '/token'),
    pending_token: trim(readfile(pending + '/token') || '')
@@ -85,7 +118,7 @@ return { cm2012: {
   return { networks };
  } },
  apply: { args: { ssid: '', key: '', channel: '', enabled: '', uplink: '', upstream_ssid: '', upstream_key: '',
-   eth_role: '', allow_upstream: '', routes_json: '', upstream_sources_json: '' }, call: function(request) {
+   eth_role: '', allow_upstream: '', routes_json: '', upstream_sources_json: '', ipv6_mode: '' }, call: function(request) {
   let a = request.args, c = cursor();
   if (!load_configs(c)) return {error:'无法读取网络配置，未应用更改。'};
   let apkey = a.key || c.get('cm2012', 'ap', 'key');
@@ -93,6 +126,7 @@ return { cm2012: {
   // Missing new arguments from an older client preserve existing settings.
   let cfg = network.validate({ eth_role: a.eth_role || c.get('cm2012','settings','eth_role') || 'wan',
    uplink: a.uplink, allow_upstream: a.allow_upstream || c.get('cm2012','settings','allow_upstream') || '0',
+   ipv6_mode: index(keys(a),'ipv6_mode') >= 0 ? a.ipv6_mode : network.ipv6_mode(c),
    routes_json: a.routes_json || sprintf('%J', network.routes(c)),
    upstream_sources_json: a.upstream_sources_json || sprintf('%J', c.get('cm2012','settings','upstream_sources') || []) });
   if (cfg.error) return cfg;

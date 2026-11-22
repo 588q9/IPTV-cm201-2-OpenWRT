@@ -164,7 +164,20 @@ function manifest(directory) {
 }
 function idle() {
  if (lstat('/etc/cm2012-transaction') || lstat('/etc/cm2012-proxy-transaction') ||
-     lstat('/tmp/cm2012-wifi/pending')) fail('网络事务未结束，拒绝安装');
+     lstat('/tmp/cm2012-wifi/pending') || lstat('/tmp/cm2012-proxy/update') ||
+     lstat('/etc/cm2012-proxy/update-undo')) fail('网络或订阅事务未结束，拒绝更新');
+}
+function same_manifest(a,b) {
+ if (length(keys(a.files)) != length(keys(b.files))) return false;
+ for (let path, row in a.files) {
+  let saved_row = b.files[path];
+  if (!saved_row || !equal(row.before,saved_row.before) || !equal(row.after,saved_row.after)) return false;
+ }
+ return true;
+}
+function affects(m, pattern) {
+ for (let path in keys(m.files)) if (match(path,pattern)) return true;
+ return false;
 }
 function verify(m,directory,rollback) {
  for (let path,row in m.files) {
@@ -202,10 +215,17 @@ try {
 idle();
 if (action == 'rollback') {
  let m = manifest(saved);
+ if (!same_manifest(manifest(base),m)) fail('输入清单与当前回退槽不匹配');
  if (!lstat(saved + '/prepared')) fail('备份尚未完成，不能自动撤销');
+ if (m.files['usr/libexec/cm2012-wifi'] && (lstat('/tmp/cm2012-wifi/ipv6.forward') ||
+     system('test "$(uci -q get cm2012.settings.ipv6_mode || echo off)" = off') != 0))
+  fail('请先关闭盒子 IPv6 并等待上联退出，再撤销程序文件');
  verify(m,saved,true);
- // Stop only the newly installed services, before changing their executables.
- for (let service in ['cm2012-proxy-guard','cm2012-mihomo','cm2012-tailscale'])
+ let services = [];
+ if (affects(m,/(^|\/)(cm2012-proxy[^/]*|cm2012-mihomo|mihomo|metacubexd)(\/|$)/))
+  services = ['cm2012-proxy-guard','cm2012-mihomo'];
+ if (affects(m,/(^|\/)(cm2012-tailscale[^/]*|tailscale|tailscaled)(\/|$)/)) push(services,'cm2012-tailscale');
+ for (let service in services)
   if (lstat('/etc/init.d/' + service) && system('CM2012_NETWORK_UPDATE_LOCK=1 /etc/init.d/' + service + ' stop >/dev/null 2>&1') != 0)
    fail('无法停止新增服务，保留文件和备份');
  for (let path,row in m.files) {

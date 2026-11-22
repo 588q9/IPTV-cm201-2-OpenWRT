@@ -7,5 +7,12 @@ remote_reconcile() {
 start() { /sbin/fw3 start && remote_reconcile; }
 stop() { /sbin/fw3 stop; }
 reload() { /sbin/fw3 reload && remote_reconcile; }
-restart() { /sbin/fw3 restart && remote_reconcile; }
+restart() {
+ # Full fw3 restart flushes the early IPv6 FORWARD gate. Reload preserves it.
+ if [ "$(uci -q get cm2012.settings.ipv6_mode)" = uplink ] || [ -f /tmp/cm2012-wifi/ipv6.forward ]; then
+  reload
+ else
+  /sbin/fw3 restart && remote_reconcile
+ fi
+}
 boot() { start; }

@@ -103,6 +103,9 @@ ready() {
  fi
  pidof dnsmasq >/dev/null || return 1
  /sbin/fw3 print >/dev/null 2>&1 || return 1
+ if [ "$(uci -q get cm2012.settings.ipv6_mode)" = uplink ]; then
+  /usr/libexec/cm2012-wifi ipv6-firewall-ready || return 1
+ fi
 }
 monotonic() { local up rest; read up rest < /proc/uptime; printf '%s' "${up%%.*}"; }
 group_active() {

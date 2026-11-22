@@ -10,7 +10,7 @@ let args = {eth_role:'lan',uplink:'wifi',allow_upstream:'1',routes_json:sprintf(
  upstream_sources_json:'["192.168.1.0/24"]'};
 let cfg = lib.validate(args);
 if (cfg.error) die(cfg.error);
-let bad = [ {eth_role:'invalid'}, {eth_role:'lan',uplink:'ethernet'}, {routes_json:'{}'},
+let bad = [ {eth_role:'invalid'}, {eth_role:'lan',uplink:'ethernet'}, {routes_json:'{}'}, {ipv6_mode:'proxy'}, {ipv6_mode:''},
  {routes_json:'invalid'}, {upstream_sources_json:'["0.0.0.0/0"]'},
  {routes_json:sprintf('%J',[route,route])} ];
 for (let edit in bad) {
@@ -44,4 +44,26 @@ if (length(changes)!=2 || changes[0].option!='device' || changes[0].value!='ap0'
  die('Three-way rollback did not preserve foreign changes');
 let all={};c.foreach('network',null,function(s){all[s['.name']]=s;});
 if (!all.lan || !all.user_route) die('UCI all-section enumeration failed');
+args.ipv6_mode = 'uplink';
+let dhcp_before = readfile(root + '/config/dhcp');
+result = lib.configure(c,lib.validate(args));
+if (result.error) die(result.error);
+if (!c.commit('network') || !c.commit('firewall') || !c.commit('cm2012')) die('IPv6 test commit failed');
+c = cursor(root + '/config',root + '/saved');
+if (c.get('network','wwan6','device') != '@wwan' || c.get('network','wwan6','delegate') != '0' ||
+    c.get('network','wwan6','auto') != '0' || lib.ipv6_mode(c) != 'uplink') die('WAN6 configuration missing');
+let forwards = 0;
+c.foreach('firewall','forwarding',function(s) {
+ if (s.src == 'lan' && s.dest == 'wan' && s.family == 'ipv4') forwards++;
+});
+if (forwards != 1 || readfile(root + '/config/dhcp') != dhcp_before) die('IPv6 migration changed DHCP or left dual-stack forwarding');
+let selection = lib.ipv6_selection('uplink','wifi','wan');
+selection.owned = true;
+let parent = {up:true,l3_device:'wlan0'};
+let wan6 = {up:true,l3_device:'wlan0',proto:'dhcpv6','ipv6-address':[{address:'2001:db8::2'}],
+ 'ipv6-prefix':[{address:'2001:db8:1::',mask:60,preferred:20,valid:40}],route:[{target:'::',mask:0,nexthop:'fe80::1'}]};
+let state = lib.ipv6_status(selection,parent,wan6,function(device,address,gateway) {
+ return device == 'wlan0' && address == '2001:db8::2' && gateway == 'fe80::1';
+});
+if (state.state != 'uplink' || state.pd_length != 60) die('IPv6 readiness did not recognize preferred global address and route');
 printf('NATIVE_NETWORK_CONTRACT_OK (%d invalid cases)\n',length(bad));

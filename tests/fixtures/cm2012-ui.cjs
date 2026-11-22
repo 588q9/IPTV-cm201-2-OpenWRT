@@ -27,12 +27,16 @@ assert.equal(calls.find(c=>c[0]==='confirm')[1][0],wanted);
 const role=controls.find(c=>Array.isArray(c.children)&&c.children.length===2&&c.children.some(o=>o.value==='lan'));
 assert.ok(role, 'Ethernet LAN choice missing');
 role.element.value='lan'; role.element.onchange();
+const ipv6=controls.find(c=>Array.isArray(c.children)&&c.children.some(o=>o.value==='uplink'));
+assert.equal(ipv6.element.value,'off');
+ipv6.element.value='uplink';
 buttons.find(b=>b.children==='新增路由').attrs.click();
 buttons.find(b=>b.children==='应用设置').attrs.click();
 const payload=calls.find(c=>c[0]==='apply')[1];
 assert.equal(payload[4],'wifi');
 assert.equal(payload[7],'lan');
 assert.equal(JSON.parse(payload[9]).length,1);
+assert.equal(payload[11],'uplink');
 console.log('CROSS_ORIGIN_CONFIRMATION_OK');
 (async()=>{
  statusReply={error:'fixture configuration read failed'};

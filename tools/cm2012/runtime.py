@@ -64,6 +64,21 @@ config interface 'wwan'
  option proto 'dhcp'
  option auto '0'
 """
+    for parent in ('wan', 'wwan'):
+        network += f"""
+config interface '{parent}6'
+ option proto 'dhcpv6'
+ option device '@{parent}'
+ option auto '0'
+ option delegate '0'
+ option reqaddress 'try'
+ option reqprefix 'auto'
+ option dynamic '0'
+ option fakeroutes '0'
+ option sourcefilter '0'
+ option peerdns '0'
+ option cm2012_ipv6 '1'
+"""
     dhcp = """config dnsmasq 'main'
  option domainneeded '1'
  option boguspriv '1'
@@ -133,13 +148,17 @@ config zone
  option masq '1'
  option mtu_fix '1'
 
-config forwarding
+config forwarding 'cm2012_lan_to_trusted'
  option src 'lan'
  option dest 'trusted'
+ option family 'ipv4'
+ option cm2012_ipv6 '1'
 
-config forwarding
+config forwarding 'cm2012_lan_to_wan'
  option src 'lan'
  option dest 'wan'
+ option family 'ipv4'
+ option cm2012_ipv6 '1'
 
 config rule
  option name 'Allow-DHCP-Renew'
@@ -164,6 +183,7 @@ config settings 'settings'
  option uplink 'ethernet'
  option eth_role 'wan'
  option allow_upstream '0'
+ option ipv6_mode 'off'
 """
     result = {name: data.encode() for name, data in (
         ('etc/config/network', network), ('etc/config/dhcp', dhcp),

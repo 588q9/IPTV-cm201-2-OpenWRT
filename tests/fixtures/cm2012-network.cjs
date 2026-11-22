@@ -127,18 +127,18 @@ const rpcSource=fs.readFileSync(path.join(__dirname,'../../configs/templates/cm2
  .replace(/a\.channel in channels/g,'channels.includes(a.channel)')
  .replace(/a\.enabled in \['0','1'\]/g,"['0','1'].includes(a.enabled)")
  .replace(/a\.uplink in \['ethernet','wifi'\]/g,"['ethernet','wifi'].includes(a.uplink)");
-function rpcFixture(fail={}) {
- const c=cursor();c.db.cm2012.ap={'.type':'ap',key:'password123'};c.db.cm2012.sta={'.type':'sta'};
+function rpcFixture(fail={},c=cursor()) {
+ c.db.cm2012.ap={'.type':'ap',key:'password123'};c.db.cm2012.sta={'.type':'sta'};
  const commands=[];const base=c.set;c.set=(...a)=>fail.set && a[1]===fail.set ? false : base(...a);
  c.commit=p=>p!==fail.commit;
  const originalLoad=c.load;c.load=p=>p!==fail.load && originalLoad(p);
  const plugin=new Function('readfile','open','mkdir','chmod','popen','lsdir','cursor','connect','loadfile',
- 'system','type','length','index','match','trim','sprintf','split','die',rpcSource)(
+ 'system','type','length','index','match','trim','sprintf','split','die','keys','push',rpcSource)(
  ()=> '12345678-1234-1234-1234-123456789abc',()=>({write:value=>value.length,close:()=>true}),p=>!(fail.lock && p.endsWith('apply.lock')),()=>true,
  ()=>null,p=>fail.proxy_pending && p==='/etc/cm2012-proxy-transaction'?['prepared']:null,()=>c,()=>({call:()=>({})}),name=>()=>name.includes('network')?lib:{},
  command=>{commands.push(command);return command.includes(' abort')? (fail.abort?1:0):command.includes(' snapshot')?(fail.snapshot?1:0):0},
  v=>Array.isArray(v)?'array':typeof v,v=>v.length,(v,x)=>v.indexOf(x),(v,r)=>v.match(r),v=>v.trim(),
- (f,v)=>JSON.stringify(v),(v,s)=>v.split(s),message=>{throw Error(message)}).cm2012;
+ (f,v)=>JSON.stringify(v),(v,s)=>v.split(s),message=>{throw Error(message)},Object.keys,(a,v)=>a.push(v)).cm2012;
  return {plugin,commands};
 }
 const rpcArgs={ssid:'CM2012 test',key:'password123',channel:'153',enabled:'1',uplink:'ethernet',
@@ -165,6 +165,92 @@ regression('network apply refuses proxy transaction and shared writer lock',()=>
   assert.ok(plugin.apply.call({args:rpcArgs}).error);
   assert.ok(!commands.some(c=>c.includes(' prepare')));
  }
+});
+function fieldCursor() {
+ const c=cursor();
+ c.db.network.wwan={'.type':'interface',device:'wlan0',proto:'dhcp',auto:'0'};
+ c.db.dhcp.lan={'.type':'dhcp',interface:'lan',ra:'disabled',dhcpv6:'disabled',start:'100',limit:'51'};
+ c.db.firewall.trusted={'.type':'zone',name:'trusted',network:'wan',input:'ACCEPT'};
+ c.db.firewall.lan={'.type':'zone',name:'lan',network:'lan'};
+ c.db.firewall.stock={'.type':'forwarding','.anonymous':true,src:'lan',dest:'wan'};
+ return c;
+}
+regression('legacy clients default to off and preserve an enabled WAN6',()=>{
+ const c=fieldCursor(), {plugin}=rpcFixture({},c);
+ assert.equal(plugin.status.call().ipv6.mode,'off');
+ const request={...rpcArgs,eth_role:'lan',uplink:'wifi',upstream_ssid:'upstream',upstream_key:'secret123'};
+ assert.ok(plugin.apply.call({args:{...request,ipv6_mode:'uplink'}}).token);
+ assert.ok(plugin.apply.call({args:request}).token);
+ assert.equal(c.db.cm2012.settings.ipv6_mode,'uplink');
+});
+regression('explicit invalid and unsupported IPv6 modes are rejected before backup',()=>{
+ for (const ipv6_mode of ['', 'direct', 'proxy', 'invalid', null]) {
+  const {plugin,commands}=rpcFixture({},fieldCursor());
+  assert.ok(plugin.apply.call({args:{...rpcArgs,ipv6_mode}}).error, String(ipv6_mode));
+  assert.ok(!commands.some(command=>command.includes(' prepare')));
+ }
+});
+regression('uplink migration isolates IPv6 without editing leases and unrelated rules',()=>{
+ const c=fieldCursor();
+ const before=structuredClone(c.db.dhcp);
+ const other={'.type':'rule',name:'user IPv6',src:'lan',dest:'vpn6',family:'ipv6',target:'ACCEPT'};
+ c.db.firewall.custom=other;
+ c.db.network.wan6={'.type':'interface',proto:'dhcpv6',device:'@wan'};
+ assert.equal(lib.configure(c,lib.validate(args({ipv6_mode:'uplink'}))).error,undefined);
+ assert.equal(c.db.network.wwan6.device,'@wwan');
+ assert.equal(c.db.network.wwan6.auto,'0');
+ assert.equal(c.db.network.wwan6.delegate,'0');
+ assert.equal(c.db.network.wwan6.fakeroutes,'0');
+ assert.equal(c.db.network.wan6.cm2012_ipv6,undefined);
+ assert.equal(c.db.firewall.stock.family,'ipv4');
+ const rules=Object.values(c.db.firewall).filter(s=>s['.type']==='rule'&&s.cm2012_ipv6==='1');
+ assert.equal(rules.find(r=>r.dest_port==='546').src_port,'547');
+ assert.ok(rules.find(r=>r.proto==='icmp').icmp_type.includes('packet-too-big'));
+ assert.equal(rules.at(-1).target,'REJECT');
+ assert.ok(rules.every(r=>r.family==='ipv6'&&r.device==='wlan0'));
+ assert.deepEqual(c.db.firewall.custom,other);
+ assert.deepEqual(c.db.dhcp,before);
+ assert.equal(lib.configure(c,lib.validate(args({ipv6_mode:'off'}))).error,undefined);
+ assert.equal(c.db.firewall.stock.family,'ipv4');
+ assert.ok(!Object.values(c.db.firewall).some(s=>s['.type']==='rule'&&s.cm2012_ipv6==='1'));
+});
+regression('overlapping WAN6, LAN RA, or custom IPv6 forwarding changes no UCI',()=>{
+ for (const edit of [
+  c=>c.db.network.wwan6={'.type':'interface',proto:'dhcpv6',device:'@wwan'},
+  c=>c.db.network.alt6={'.type':'interface',proto:'static',device:'wlan0',ip6addr:'2001:db8::1/64'},
+  c=>c.db.dhcp.lan.ra='server',
+  c=>c.db.firewall.custom={'.type':'forwarding',src:'lan',dest:'wan',family:'ipv6'},
+ ]) {
+  const c=fieldCursor();edit(c);const before=structuredClone(c.db);
+  assert.ok(lib.configure(c,lib.validate(args({ipv6_mode:'uplink'}))).error);
+  assert.deepEqual(c.db,before);
+ }
+});
+regression('rollback matches migrated anonymous forwarding across index changes',()=>{
+ const old={'.type':'forwarding','.anonymous':true,'.name':'cfg01','src':'lan','dest':'wan'};
+ const next={...old,'.name':'cfg03',family:'ipv4',cm2012_ipv6:'1'};
+ assert.equal(lib.section_key(old),lib.section_key(next));
+ const key=lib.section_key(old);
+ assert.deepEqual(lib.restore_diff({[key]:old},{[key]:next},{[key]:next}),[
+  {section:key,option:'family',value:null},{section:key,option:'cm2012_ipv6',value:null}]);
+});
+regression('uplink status requires a preferred address and an effective route on the active device',()=>{
+ const config={mode:'uplink',child:'wwan6',device:'wlan0',owned:true};
+ const parent={up:true,l3_device:'wlan0'};
+ const wan6={up:true,proto:'dhcpv6',l3_device:'wlan0',route:[{target:'::',mask:0,nexthop:'fe80::1'}],
+  'ipv6-address':[{address:'2001:db8:1::2',mask:64,preferred:30,valid:60}],
+  'ipv6-prefix':[{address:'2001:db8:2::',mask:60,preferred:0,valid:45},{address:'fc00:1::',mask:56,valid:90}]};
+ const route=(device,address,via)=>device==='wlan0'&&address==='2001:db8:1::2'&&via==='fe80::1';
+ const observed=lib.ipv6_status(config,parent,wan6,route);
+ assert.equal(observed.state,'uplink');
+ assert.equal(observed.pd_length,null);
+ assert.equal(observed.uplink,'wwan6');
+ assert.equal(lib.ipv6_status(config,parent,{...wan6,'ipv6-prefix':[{address:'2001:db8:2::',mask:64,preferred:100}]},route).pd_length,64);
+ assert.equal(lib.ipv6_status(config,parent,wan6,()=>false).state,'waiting_uplink');
+ assert.equal(lib.ipv6_status(config,parent,{...wan6,l3_device:'eth0'},route).state,'waiting_uplink');
+ assert.equal(lib.ipv6_status(config,{...parent,up:false},wan6,route).uplink,'');
+ assert.equal(lib.ipv6_status(config,parent,{...wan6,'ipv6-address':[{address:'fd00::2'}]},()=>true).state,'waiting_uplink');
+ assert.equal(lib.ipv6_status({...config,blocked:true},parent,wan6,route).state,'blocked');
 });
 const restoreSource=fs.readFileSync(path.join(__dirname,'../../configs/templates/cm2012-network-restore.uc'),'utf8')
  .replace(/^import .*;$/gm,'').replace(/for \(let (\w+) in /g,'for (let $1 of ');

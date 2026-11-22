@@ -14,6 +14,7 @@ config_get enabled ap enabled 1
 config_get upstream sta ssid
 config_get uplink settings uplink ethernet
 config_get eth_role settings eth_role wan
+config_get ipv6_mode settings ipv6_mode off
 generation=$(sha256sum /etc/config/cm2012)
 generation=${generation%% *}
 render_ap() {
@@ -38,9 +39,120 @@ sta_channel() {
  elif [ "$freq" -ge 5000 ] && [ "$freq" -le 5895 ]; then echo $(((freq-5000)/5))
  else return 1; fi
 }
+# IPv6 uplink lifecycle
+ipv6_active=''
+ipv6_owned() { [ "$(uci -q get "network.$1.cm2012_ipv6")" = 1 ]; }
+ipv6_filter() {
+ ip6tables -w 2 "$@" -m comment --comment cm2012-uplink6 -j DROP >/dev/null 2>&1
+}
+ipv6_rule() {
+ local action="$1" result
+ shift
+ if ipv6_filter -C "$@"; then
+  [ "$action" != delete ] || ipv6_filter -D "$@"
+ else
+  result=$?
+  [ "$result" = 1 ] || return "$result"
+  case "$action" in install) ipv6_filter -I "$@";; delete) return 0;; *) return 1;; esac
+ fi
+}
+ipv6_guard() {
+ # These rules survive a fw3 reload while UCI has moved to the next uplink.
+ ipv6_rule "$1" FORWARD -i "$2" -o "$3" &&
+ ipv6_rule "$1" INPUT -i "$3" -p tcp -m conntrack ! --ctstate ESTABLISHED,RELATED &&
+ ipv6_rule "$1" INPUT -i "$3" -p udp ! --dport 546 -m conntrack ! --ctstate ESTABLISHED,RELATED
+}
+ipv6_clear_guard() {
+ local lan device addresses
+ [ ! -f "$state/ipv6.forward" ] || {
+  read -r lan device < "$state/ipv6.forward" || return 1
+  case "$lan:$device" in ap0:eth0|ap0:wlan0|br-lan:wlan0) ;; *) return 1;; esac
+  addresses=$(ip -o -6 addr show scope global) || return 1
+  if printf '%s\n' "$addresses" | awk -v dev="$device" '$2 == dev { found=1 } END { exit !found }'; then return 1; fi
+  ipv6_guard delete "$lan" "$device" || return 1
+  rm -f "$state/ipv6.forward"
+ }
+}
+ipv6_stop() {
+ if [ -n "$ipv6_active" ]; then
+  ubus -t 3 call "network.interface.$ipv6_active" down >/dev/null || return 1
+  ipv6_active=''
+ fi
+ ipv6_clear_guard
+}
+ipv6_reset() {
+ local child object
+ for child in wan6 wwan6; do
+  ipv6_owned "$child" || continue
+  object="network.interface.$child"
+  if [ "$(ubus -t 3 -S list "$object")" = "$object" ]; then
+   ubus -t 3 call "$object" down >/dev/null || return 1
+  fi
+ done
+ ipv6_clear_guard
+}
+ipv6_input_guarded() {
+ ip6tables -w 2 -C INPUT -i "$1" -m comment --comment '!fw3: CM2012 IPv6 uplink input deny' -j reject >/dev/null 2>&1
+}
+ipv6_firewall_ready() {
+ local device=eth0 lan=ap0
+ [ "$ipv6_mode" = uplink ] || return 0
+ [ "$uplink" != wifi ] || device=wlan0
+ [ "$eth_role" != lan ] || lan=br-lan
+ ipv6_input_guarded "$device" || return 1
+ [ ! -f "$state/ipv6.forward" ] || ipv6_guard check "$lan" "$device"
+}
+ipv6_sync() {
+ local parent child device lan=ap0 status
+ [ "$ipv6_mode" = uplink ] || return 0
+ case "$uplink:$eth_role" in
+  wifi:*) parent=wwan; device=wlan0;;
+  ethernet:wan) parent=wan; device=eth0;;
+  *) return 0;;
+ esac
+ [ "$eth_role" != lan ] || lan=br-lan
+ child="${parent}6"
+ if ! ipv6_owned "$child" || [ "$(uci -q get "network.$child.proto")" != dhcpv6 ] ||
+    [ "$(uci -q get "network.$child.device")" != "@$parent" ] ||
+    [ "$(uci -q get "network.$child.auto")" != 0 ] || [ "$(uci -q get "network.$child.delegate")" != 0 ]; then
+  ipv6_stop || true
+  touch "$state/ipv6.blocked"
+  return 0
+ fi
+ status=$(ubus -t 3 call "network.interface.$parent" status 2>/dev/null) || status='{}'
+ if [ "$(jsonfilter -s "$status" -e '@.up')" != true ] ||
+    [ "$(jsonfilter -s "$status" -e '@.l3_device')" != "$device" ]; then
+  ipv6_stop || true
+  rm -f "$state/ipv6.blocked"
+  return 0
+ fi
+ if ! ipv6_input_guarded "$device"; then
+  ipv6_stop || true
+  touch "$state/ipv6.blocked"
+  return 0
+ fi
+ if [ "$ipv6_active" = "$child" ] && ipv6_guard check "$lan" "$device"; then
+  status=$(ubus -t 3 call "network.interface.$child" status 2>/dev/null) || status='{}'
+  if [ "$(jsonfilter -s "$status" -e '@.autostart')" = true ]; then
+   rm -f "$state/ipv6.blocked"
+   return 0
+  fi
+ elif ! ipv6_stop || ! printf '%s %s\n' "$lan" "$device" > "$state/ipv6.forward" ||
+      ! ipv6_guard install "$lan" "$device"; then
+  touch "$state/ipv6.blocked"
+  return 0
+ fi
+ ipv6_active=$child
+ if ubus -t 3 call "network.interface.$child" up >/dev/null; then
+  rm -f "$state/ipv6.blocked"
+ else
+  touch "$state/ipv6.blocked"
+ fi
+}
 host_pid=''; sta_pid=''
 cleanup() {
  rm -f "$state/ready" "$state/pending/ready"
+ [ -z "${ipv6_active:-}" ] || ipv6_stop || true
  [ ! -x /usr/libexec/cm2012-remote ] || /usr/libexec/cm2012-remote suspend || true
  [ -z "$host_pid" ] || kill "$host_pid" 2>/dev/null || true
  [ -z "$sta_pid" ] || kill "$sta_pid" 2>/dev/null || true
@@ -67,6 +179,7 @@ run)
  trap 'exit 0' TERM INT
  trap cleanup EXIT
  rm -f "$state/ready"
+ if ipv6_reset; then ipv6_reset_pending=0; else ipv6_reset_pending=1; fi
  ifdown wan; ifdown wwan
  if [ "$uplink" = ethernet ] && [ "$eth_role" = wan ]; then ifup wan; fi
  if [ "$eth_role" = lan ]; then ifup lan; /etc/init.d/dnsmasq restart; fi
@@ -101,8 +214,15 @@ run)
    fi
    if ubus call network.interface.wwan status | grep -q '"up": true'; then printf '%s' "$generation" >"$state/ready"; fi
   elif [ "$uplink" = wifi ]; then
+   ipv6_stop || true
    if ubus call network.interface.wwan status | grep -q '"up": true'; then ifdown wwan; fi
    rm -f "$state/ready"
+  fi
+  if [ "$ipv6_mode" = uplink ]; then
+   if [ "$ipv6_reset_pending" = 1 ] && ipv6_reset; then ipv6_reset_pending=0; fi
+   if [ "$ipv6_reset_pending" = 0 ]; then
+    if [ "$uplink" != wifi ] || [ -s "$state/ready" ]; then ipv6_sync; fi
+   else touch "$state/ipv6.blocked"; fi
   fi
   sleep 5
  done
@@ -110,6 +230,9 @@ run)
  ;;
 transaction)
  exec /usr/libexec/cm2012-network transaction
+ ;;
+ipv6-firewall-ready)
+ ipv6_firewall_ready
  ;;
 *) exit 2;;
 esac

@@ -24,6 +24,8 @@ function fixture() {
  const file=data=>({kind:'file',mode:0o600,sha256:digest(data)});
  function run(action,files) {
   if(files) write('/tmp/cm2012-build-test/update.json',JSON.stringify({format:1,files}));
+  if(action==='rollback' && !fs.existsSync(target('/tmp/cm2012-build-test/update.json')))
+   write('/tmp/cm2012-build-test/update.json',fs.readFileSync(target('/etc/cm2012-network-update/update.json')));
   try {execute([action,'/tmp/cm2012-build-test'],
    p=>{try{return fs.readFileSync(target(p),'utf8')}catch{return null}},
    (p,m,mode)=>{try{const fd=fs.openSync(target(p),'w',mode);modes.set(p,mode);return {write:v=>fs.writeSync(fd,v),close:()=>{fs.closeSync(fd);return true}}}catch{return null}},
@@ -60,6 +62,36 @@ function fixture() {
   f.write('/usr/bin/original','user-edit');
   assert.throws(()=>f.run('rollback'),/后续修改/);
   assert.equal(fs.readFileSync(f.target('/usr/bin/original'),'utf8'),'user-edit');
+ } finally {f.close()}
+}
+{
+ const f=fixture();try {
+  f.write('/usr/bin/original','old');f.write('/tmp/cm2012-build-test/payload/usr/bin/original','new');
+  f.run('install',{'usr/bin/original':{before:f.file('old'),after:f.file('new')}});
+  assert.throws(()=>f.run('rollback',{'usr/bin/original':{before:f.file('old'),after:f.file('other')}}),/清单.*不匹配/);
+  assert.equal(fs.readFileSync(f.target('/usr/bin/original'),'utf8'),'new');
+ } finally {f.close()}
+}
+for (const pending of ['/tmp/cm2012-proxy/update','/etc/cm2012-proxy/update-undo']) {
+ const f=fixture();try {
+  f.write('/tmp/cm2012-build-test/payload/usr/bin/new','new');
+  f.write(pending+'/owner','busy');
+  assert.throws(()=>f.run('install',{'usr/bin/new':{before:null,after:f.file('new')}}),/事务未结束/);
+  assert.ok(!fs.existsSync(f.target('/usr/bin/new')));
+ } finally {f.close()}
+}
+{
+ const f=fixture();try {
+  const name='usr/libexec/cm2012-wifi';
+  f.write('/'+name,'old');f.write('/tmp/cm2012-build-test/payload/'+name,'new');
+  f.write('/etc/init.d/cm2012-mihomo','proxy');f.write('/etc/init.d/cm2012-tailscale','tailscale');
+  f.run('install',{[name]:{before:f.file('old'),after:f.file('new')}});
+  f.write('/tmp/cm2012-wifi/ipv6.forward','br-lan wlan0');
+  assert.throws(()=>f.run('rollback'),/先关闭.*IPv6/);
+  fs.unlinkSync(f.target('/tmp/cm2012-wifi/ipv6.forward'));
+  f.run('rollback');
+  assert.ok(!f.stopped.some(c=>/cm2012-(mihomo|tailscale) stop/.test(c)));
+  assert.equal(fs.readFileSync(f.target('/'+name),'utf8'),'old');
  } finally {f.close()}
 }
 {
