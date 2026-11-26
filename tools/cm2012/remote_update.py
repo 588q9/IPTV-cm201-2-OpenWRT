@@ -40,16 +40,30 @@ def snapshot_update(root, rootfs, host, output):
     candidates = {n:e for n,e in read_tar_bytes(rootfs.read_bytes()).items()
                   if allowed_path(n) and not stat.S_ISDIR(e.mode)}
     job = '/tmp/cm2012-build-' + uuid.uuid4().hex[:12]
-    with SSHLink(host) as link:
-        create_private_job(link, job)
-        link.upload('',job + '/paths', ('\n'.join(sorted(candidates)) + '\n').encode())
-        link.command('while IFS= read -r p; do if [ -e "/$p" ] || [ -L "/$p" ]; then '
-                     'printf "%s\\n" "$p"; fi; done <' + job + '/paths >' + job + '/existing')
-        link.command('tar -czf ' + job + '/before.tar.gz -C / -T ' + job + '/existing',300)
-        data = link.run('cat ' + job + '/before.tar.gz',timeout=300)
-    bundle = make_update(root,read_tar_bytes(data),candidates)
-    output.parent.mkdir(parents=True,exist_ok=True)
-    output.write_bytes(bundle)
+    output_written = False
+    try:
+        with SSHLink(host) as link:
+            create_private_job(link, job)
+            link.upload('', job + '/paths', ('\n'.join(sorted(candidates)) + '\n').encode())
+            link.command('while IFS= read -r p; do if [ -e "/$p" ] || [ -L "/$p" ]; then '
+                         'printf "%s\\n" "$p"; fi; done <' + job + '/paths >' + job + '/existing')
+            link.command('tar -czf ' + job + '/before.tar.gz -C / -T ' + job + '/existing', 300)
+            data = link.run('cat ' + job + '/before.tar.gz', timeout=300)
+            bundle = make_update(root, read_tar_bytes(data), candidates)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(bundle)
+            output_written = True
+            # Only this UUID directory, after the local artifact is written.
+            link.command('rm -rf -- ' + job)
+    except BaseException as error:
+        diagnostic = ('快照清理失败；本地产物保留在 ' + str(output) + '；' if output_written else '快照失败；')
+        diagnostic += '远端诊断目录：' + job
+        if isinstance(error, Exception):
+            # The CLI prints str(error), so a note alone would hide this path.
+            raise RuntimeError(diagnostic) from error
+        # Cancellation must retain its type and still expose the job path.
+        error.add_note(diagnostic)
+        raise
     return {'size':len(bundle),'sha256':hashlib.sha256(bundle).hexdigest(),'snapshot_job':job}
 
 

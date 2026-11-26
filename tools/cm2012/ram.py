@@ -14,7 +14,7 @@ from .artifacts import verify_output
 from .compiler import compile_all
 from .images import gz, kernel_from, sha256
 from .layout import bootargs_map
-from .serial_link import Link
+from .serial_link import Link, read_until
 
 
 def patch_bootloader(original, expected_sha):
@@ -61,7 +61,20 @@ def prepare_reset(link):
 
 
 async def bootrom_console(hiloot_root, config, stock):
-    sys.path.insert(0, str(hiloot_root))
+    import_path = str(hiloot_root)
+    sys.path.insert(0, import_path)
+    try:
+        await _bootrom_console(config, stock)
+    finally:
+        # Remove only the entry we inserted, preserving paths added by imports
+        # and any pre-existing occurrence of the same directory.
+        for index, path in enumerate(sys.path):
+            if path is import_path:
+                del sys.path[index]
+                break
+
+
+async def _bootrom_console(config, stock):
     import serial
     import serial_asyncio
     from bootimg import BootParam, Memcpy
@@ -115,9 +128,7 @@ async def bootrom_console(hiloot_root, config, stock):
 
 def enter_fast_load(wire, address):
     wire.write(f'loady {address:#x} 921600\r'.encode())
-    sink = object.__new__(Link)
-    sink.wire = wire
-    sink.until(b'press ENTER', 5)
+    read_until(wire, b'press ENTER', 5)
     wire.baudrate = 921600
     # 已核对原厂 cmd_load：打印提示后前后各等待50ms才读回车。
     time.sleep(.2)
@@ -136,8 +147,6 @@ def upload_ram(wire, path, address):
     else:
         raise ValueError('未验证的 RAM 装载地址')
     enter_fast_load(wire, address)
-    sink = object.__new__(Link)
-    sink.wire = wire
 
     def read(count, timeout=3):
         wire.timeout = timeout
@@ -162,14 +171,14 @@ def upload_ram(wire, path, address):
     for _ in range(5):
         wire.write(b'\x1b')
         try:
-            sink.until(b'fastboot#', 2)
+            read_until(wire, b'fastboot#', 2)
             break
         except TimeoutError:
             pass
     else:
         raise TimeoutError('RAM 传输后未恢复原厂命令行')
     wire.write(f'crc32 {address:#x} {len(data):x}\r'.encode())
-    reply = sink.until(b'fastboot#', 20)
+    reply = read_until(wire, b'fastboot#', 20)
     checksum = re.search(rb'==>\s*([0-9a-fA-F]{8})', reply)
     if not checksum or int(checksum.group(1), 16) != zlib.crc32(data) & 0xffffffff:
         raise ValueError('RAM 内容 CRC32 不一致，未执行镜像')
@@ -191,14 +200,12 @@ def validate_uimage(kernel):
 
 def checked_ram_boot(wire, args):
     """读回完整参数再执行内核；出现提示符本身不能证明 setenv 成功。"""
-    sink = object.__new__(Link)
-    sink.wire = wire
     wire.write(('setenv bootargs ' + args + '\r').encode())
-    response = sink.until(b'fastboot#', 3)
+    response = read_until(wire, b'fastboot#', 3)
     if re.search(rb'Unknown command|Usage:|Error|error|too (?:long|many)', response):
         raise ValueError('RAM 启动参数设置失败，未执行内核')
     wire.write(b'printenv bootargs\r')
-    reply = sink.until(b'fastboot#', 3).replace(b'\r', b'')
+    reply = read_until(wire, b'fastboot#', 3).replace(b'\r', b'')
     actual = re.findall(rb'(?m)^bootargs=([^\n]*)\n', reply)
     if actual != [args.encode()]:
         raise ValueError('RAM 启动参数读回不一致，未执行内核')
@@ -257,9 +264,7 @@ def ram_test(root, config, stock, output, bootstrap=False, *, installation=False
     try:
         wire.open()
         wire.write(b'\r')
-        sink = object.__new__(Link)
-        sink.wire = wire
-        sink.until(b'fastboot#', 3)
+        read_until(wire, b'fastboot#', 3)
         upload_ram(wire, kernel_path, 0x020007c0)
         upload_ram(wire, ram_path, 0x06000000)
         checked_ram_boot(wire, args)

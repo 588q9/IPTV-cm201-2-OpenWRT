@@ -114,6 +114,18 @@ def send_frames(wire, data, timeout=2):
         raise ValueError('上传结束未确认')
 
 
+def read_until(wire, marker, timeout=15, limit=1048576):
+    """Read a bounded control response without consuming bytes after its marker."""
+    data, deadline = bytearray(), time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        data.extend(wire.read(1))
+        if data.endswith(marker):
+            return bytes(data)
+        if len(data) > limit:
+            raise RuntimeError('串口控制响应过长')
+    raise TimeoutError('串口控制响应超时')
+
+
 class Link:
     def __init__(self, port):
         import serial
@@ -153,14 +165,7 @@ class Link:
                 raise
 
     def until(self, marker, timeout=15, limit=1048576):
-        data, deadline = bytearray(), time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            data.extend(self.wire.read(1))
-            if data.endswith(marker):
-                return bytes(data)
-            if len(data) > limit:
-                raise RuntimeError('串口控制响应过长')
-        raise TimeoutError('串口控制响应超时')
+        return read_until(self.wire, marker, timeout, limit)
 
     def command(self, text, timeout=15):
         token = 'CM_DONE_' + uuid.uuid4().hex[:12]

@@ -3,7 +3,7 @@ import re
 import stat
 import uuid
 
-from .archives import Entry, read_tar_bytes, tar_bytes
+from .archives import Entry, normalize_entries, read_tar_bytes, tar_bytes
 from .compiler import compile_all
 from .device_jobs import create_private_job
 from .images import CMDLINE
@@ -65,7 +65,7 @@ def build(root, config, stock, output, *, ssh_host=None):
     from .remote_assets import apk_payload, asset_files
     package_files, apk_bytes = apk_payload(root, locks, seed)
     payload.update(package_files)
-    payload = read_tar_bytes(tar_bytes(payload))
+    payload = normalize_entries(payload)
     packed = tar_bytes(payload)
     required = required_ram_kib(sum(len(e.data) for e in seed.values()) +
                                sum(len(e.data) for e in overlay.values()) + apk_bytes * 16, len(packed))
