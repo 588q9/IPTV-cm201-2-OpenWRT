@@ -10,6 +10,58 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NetworkTests(unittest.TestCase):
+    def test_ap_stop_waits_and_reaps_only_its_owned_children(self):
+        shell = shutil.which('sh')
+        if not shell:
+            self.skipTest('POSIX sh unavailable')
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder); proc=root/'proc'; proc.mkdir()
+            commands={10:b'/bin/sh\0/usr/libexec/cm2012-wifi\0run\0',
+                      11:b'/usr/sbin/hostapd\0/tmp/cm2012-wifi/hostapd.conf\0',
+                      12:b'/usr/sbin/wpa_supplicant\0-Dnl80211\0-iwlan0\0-c/tmp/cm2012-wifi/supplicant.conf\0',
+                      99:b'/usr/sbin/hostapd\0/etc/unrelated.conf\0'}
+            for pid,cmd in commands.items():
+                path=proc/str(pid);path.mkdir();(path/'cmdline').write_bytes(cmd)
+                (path/'stat').write_text(str(pid)+' (owned) S '+'0 '*18+'123\n',newline='\n')
+            for module in ['cfg80211','hi_sdio_detect','wlan_mt7668_sdio']:
+                (root/'modules'/module).mkdir(parents=True)
+            (root/'ap0').mkdir();(root/'ipv6.uc').touch()
+            text=(ROOT/'configs/templates/cm2012-ap').read_text(encoding='utf-8')
+            text=text.replace('/proc/', '$proc_root/').replace('/sys/module/', (root/'modules').as_posix()+'/')
+            text=text.replace('/sys/class/net/ap0', (root/'ap0').as_posix())
+            text=text.replace('/usr/libexec/cm2012-ipv6.uc', (root/'ipv6.uc').as_posix())
+            functions=root/'functions.sh';functions.write_text(text,encoding='utf-8',newline='\n')
+            result=subprocess.run([shell,str(ROOT/'tests/fixtures/cm2012-ap-stop.sh'),functions.as_posix(),
+                                   proc.as_posix(),(root/'trace').as_posix()],capture_output=True,timeout=15)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn(b'CM_AP_OWNED_STOP_OK',result.stdout)
+
+    def test_wifi_cleanup_stops_children_before_remote_teardown(self):
+        shell=shutil.which('sh')
+        if not shell:self.skipTest('POSIX sh unavailable')
+        source=(ROOT/'configs/templates/cm2012-wifi').read_text(encoding='utf-8')
+        cleanup='cleanup() {'+source.split('cleanup() {',1)[1].split('\nstart_ap()',1)[0]
+        cleanup=cleanup.replace('[ ! -x /usr/libexec/cm2012-remote ] || /usr/libexec/cm2012-remote suspend || true',
+                                'remote_suspend || true')
+        with tempfile.TemporaryDirectory() as folder:
+            script=Path(folder)/'cleanup.sh'
+            script.write_text(cleanup+'''
+state=$1
+host_pid=11;sta_pid=12;ipv6_active=wwan6
+ipv6_stop() { echo gate; }
+remote_suspend() { echo remote; }
+kill() { echo "kill ${2:-$1}"; }
+ubus() { :; }
+wait() { :; }
+cleanup
+''',encoding='utf-8',newline='\n')
+            result=subprocess.run([shell,script.as_posix(),folder],capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stderr)
+            lines=result.stdout.splitlines()
+            self.assertLess(lines.index('gate'),lines.index('kill 11'))
+            self.assertLess(lines.index('kill 11'),lines.index('remote'))
+            self.assertLess(lines.index('kill 12'),lines.index('remote'))
+
     def test_ipv6_activates_only_for_the_ready_owned_parent_with_a_firewall_gate(self):
         shell = shutil.which('sh')
         if not shell:

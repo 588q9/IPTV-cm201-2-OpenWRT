@@ -9,7 +9,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     if sys.version_info[:2] != (3, 12):
-        raise RuntimeError('本流程要求 Python 3.12，请使用已安装的 3.12 解释器')
+        version = '.'.join(map(str, sys.version_info[:2]))
+        raise RuntimeError(f'本流程仅支持 Python 3.12；当前 {version}：{sys.executable}。'
+                           '请使用 py -3.12 tools/project.py 或实际的 Python 3.12 解释器')
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     prepare = commands.add_parser('prepare', help='联网准备全部固定资源')

@@ -78,8 +78,8 @@ reload_network() {
  /etc/init.d/cm2012-ap stop || return 1
  ifdown lan || return 1
  ubus call network reload >/dev/null || return 1
- /etc/init.d/firewall restart || return 1
- /etc/init.d/cm2012-ap restart || return 1
+ CM2012_PROXY_FIREWALL=1 /etc/init.d/firewall restart || return 1
+ /etc/init.d/cm2012-ap start || return 1
  /etc/init.d/dnsmasq restart || return 1
 }
 ready() {
