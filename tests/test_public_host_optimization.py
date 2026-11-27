@@ -93,6 +93,43 @@ class NormalizeEntriesTests(unittest.TestCase):
 
 
 class SnapshotLifetimeTests(unittest.TestCase):
+    def test_snapshot_never_requests_existing_preserved_configuration_contents(self):
+        from cm2012 import remote_update
+        from cm2012.archives import Entry,tar_bytes,read_tar_bytes
+        job='/tmp/cm2012-build-'+'a'*12
+        uploads={}
+        presence=b'etc/config/cm2012\n'
+        class Transport:
+            def __enter__(self):return self
+            def __exit__(self,*args):return False
+            def command(self,*args):return ''
+            def upload(self,helper,target,data):uploads[target]=data
+            def run(self,*args,**kwargs):
+                entries={'usr/bin/tool':Entry(stat.S_IFREG|0o755,b'old')}
+                if presence is not None:entries[job.lstrip('/')+'/preserved-configs']=Entry(stat.S_IFREG|0o600,presence)
+                return tar_bytes(entries)
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);image=root/'rootfs.tar.gz';output=root/'update.tar.gz'
+            image.write_bytes(tar_bytes({'usr/bin/tool':Entry(stat.S_IFREG|0o755,b'new'),
+                'etc/config/cm2012':Entry(stat.S_IFREG|0o600,b'synthetic defaults')}))
+            with patch('cm2012.ssh_link.SSHLink',return_value=Transport()), \
+                 patch.object(remote_update.uuid,'uuid4',return_value=SimpleNamespace(hex='a'*32)):
+                remote_update.snapshot_update(ROOT,image,'fixture',output)
+            self.assertEqual(uploads[job+'/paths'],b'usr/bin/tool\n')
+            self.assertEqual(uploads[job+'/preserve-paths'],b'etc/config/cm2012\n')
+            self.assertNotIn('payload/etc/config/cm2012',read_tar_bytes(output.read_bytes()))
+            original=output.read_bytes()
+            for presence in (None,b'etc/config/unknown\n',b'etc/config/cm2012\netc/config/cm2012\n'):
+                with self.subTest(presence=presence),patch('cm2012.ssh_link.SSHLink',return_value=Transport()), \
+                     patch.object(remote_update.uuid,'uuid4',return_value=SimpleNamespace(hex='a'*32)):
+                    with self.assertRaises(RuntimeError):remote_update.snapshot_update(ROOT,image,'fixture',output)
+                    self.assertEqual(output.read_bytes(),original)
+            presence=b''
+            with patch('cm2012.ssh_link.SSHLink',return_value=Transport()), \
+                 patch.object(remote_update.uuid,'uuid4',return_value=SimpleNamespace(hex='a'*32)):
+                remote_update.snapshot_update(ROOT,image,'fixture',output)
+            self.assertEqual(read_tar_bytes(output.read_bytes())['payload/etc/config/cm2012'].data,b'synthetic defaults')
+
     def exercise(self, stage=None):
         from cm2012 import remote_update
         from cm2012.archives import Entry, read_tar_bytes, tar_bytes

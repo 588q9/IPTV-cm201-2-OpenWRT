@@ -39,17 +39,36 @@ def snapshot_update(root, rootfs, host, output):
     from .ssh_link import SSHLink
     candidates = {n:e for n,e in read_tar_bytes(rootfs.read_bytes()).items()
                   if allowed_path(n) and not stat.S_ISDIR(e.mode)}
+    preserved = {n for n in candidates if n.startswith(tuple(POLICY['preserve_existing_roots']))}
     job = '/tmp/cm2012-build-' + uuid.uuid4().hex[:12]
     output_written = False
     try:
         with SSHLink(host) as link:
             create_private_job(link, job)
-            link.upload('', job + '/paths', ('\n'.join(sorted(candidates)) + '\n').encode())
+            link.upload('', job + '/paths', ('\n'.join(sorted(set(candidates)-preserved)) + '\n').encode())
             link.command('while IFS= read -r p; do if [ -e "/$p" ] || [ -L "/$p" ]; then '
                          'printf "%s\\n" "$p"; fi; done <' + job + '/paths >' + job + '/existing')
+            marker = job.lstrip('/') + '/preserved-configs'
+            if preserved:
+                # Existence is sufficient: make_update never replaces existing UCI.
+                # Do not pull Wi-Fi keys, subscriptions or other config contents.
+                link.upload('', job + '/preserve-paths', ('\n'.join(sorted(preserved)) + '\n').encode())
+                link.command('while IFS= read -r p; do if [ -e "/$p" ] || [ -L "/$p" ]; then '
+                             'printf "%s\\n" "$p"; fi; done <' + job + '/preserve-paths >' + job + '/preserved-configs')
+                link.command('printf "%s\\n" ' + marker + ' >>' + job + '/existing')
             link.command('tar -czf ' + job + '/before.tar.gz -C / -T ' + job + '/existing', 300)
             data = link.run('cat ' + job + '/before.tar.gz', timeout=300)
-            bundle = make_update(root, read_tar_bytes(data), candidates)
+            before = read_tar_bytes(data)
+            if preserved:
+                record = before.pop(marker, None)
+                if record is None or not stat.S_ISREG(record.mode):
+                    raise ValueError('现存配置存在性记录缺失')
+                names = record.data.decode('utf-8').splitlines()
+                if len(names) != len(set(names)) or any(n not in preserved for n in names):
+                    raise ValueError('现存配置存在性记录非法')
+                for name in names:
+                    before[name] = Entry(stat.S_IFREG | 0o600)
+            bundle = make_update(root, before, candidates)
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(bundle)
             output_written = True
