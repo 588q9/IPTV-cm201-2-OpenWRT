@@ -122,15 +122,15 @@ const rpcSource=fs.readFileSync(path.join(__dirname,'../../configs/templates/cm2
  .replace(/a\.uplink in \['ethernet','wifi'\]/g,"['ethernet','wifi'].includes(a.uplink)");
 function rpcFixture(fail={},c=cursor()) {
  c.db.cm2012.ap={'.type':'ap',key:'password123'};c.db.cm2012.sta={'.type':'sta'};
- const commands=[];const base=c.set;c.set=(...a)=>fail.set && a[1]===fail.set ? false : base(...a);
+ const commands=[],lifecycle=[];const base=c.set;c.set=(...a)=>fail.set && a[1]===fail.set ? false : base(...a);
  c.commit=p=>p!==fail.commit;
  const originalLoad=c.load;c.load=p=>p!==fail.load && originalLoad(p);
  const runtime=require('./device-state-io.cjs').stateIO(fail);
  const globals={...runtime,cursor:()=>c,connect:()=>({call:()=>({})}),popen:()=>null,
   loadfile:name=>()=>name.includes('network-lib')?lib:name.includes('wireless-lib')?{}:runtime.load(name),
-  system:command=>{commands.push(command);return command.includes(' abort')?(fail.abort?1:0):command.includes(' snapshot')?(fail.snapshot?1:0):0}};
+  system:command=>{commands.push(command);if(command.includes(' snapshot'))lifecycle.push(runtime.dirs.has('/tmp/cm2012-wifi/apply.lock'));return command.includes(' abort')?(fail.abort?1:0):command.includes(' snapshot')?(fail.snapshot?1:0):0}};
  const plugin=new Function(...Object.keys(globals),rpcSource)(...Object.values(globals)).cm2012;
- return {plugin,commands};
+ return {plugin,commands,runtime,lifecycle};
 }
 const rpcArgs={ssid:'CM2012 test',key:'password123',channel:'153',enabled:'1',uplink:'ethernet',
  upstream_ssid:'',upstream_key:'',eth_role:'wan',allow_upstream:'0',routes_json:'[]',upstream_sources_json:'[]'};
@@ -176,7 +176,7 @@ regression('legacy clients default to off and preserve an enabled WAN6',()=>{
  assert.equal(c.db.cm2012.settings.ipv6_mode,'uplink');
 });
 regression('explicit invalid and unsupported IPv6 modes are rejected before backup',()=>{
- for (const ipv6_mode of ['', 'direct', 'proxy', 'invalid', null]) {
+ for (const ipv6_mode of ['', 'proxy', 'invalid', null]) {
   const {plugin,commands}=rpcFixture({},fieldCursor());
   assert.ok(plugin.apply.call({args:{...rpcArgs,ipv6_mode}}).error, String(ipv6_mode));
   assert.ok(!commands.some(command=>command.includes(' prepare')));
@@ -246,7 +246,7 @@ regression('uplink status requires a preferred address and an effective route on
 });
 const restoreSource=fs.readFileSync(path.join(__dirname,'../../configs/templates/cm2012-network-restore.uc'),'utf8')
  .replace(/^import .*;$/gm,'').replace(/for \(let (\w+) in /g,'for (let $1 of ');
-function restoreFixture(fail) {
+function restoreFixture(fail,runtime) {
  const cursors={};
  for(const stage of ['before','applied','live']) {
   const c=cursor();for(const config of ['cm2012','network','dhcp','firewall'])c.db[config]={};
@@ -258,9 +258,15 @@ function restoreFixture(fail) {
   }
   cursors[stage]=c;
  }
- new Function('ARGV','cursor','loadfile','die','push',restoreSource)(['journal','config'],
+ if(runtime) {
+  cursors.before.db.dhcp.lan={'.type':'dhcp',ra:'disabled',dhcpv6:'disabled'};
+  cursors.applied.db.dhcp.lan={'.type':'dhcp',ra:'disabled',dhcpv6:'server',cm2012_ipv6_lan:'1',cm2012_ipv6_ra:'disabled'};
+  cursors.live.db.dhcp.lan={...cursors.applied.db.dhcp.lan,ra:'server',cm2012_ipv6_ra:'server',dns:['fe80::1234','2001:db8::53'],cm2012_ipv6_dns:'fe80::1234'};
+ }
+ new Function('ARGV','cursor','loadfile','die','push','readfile','sha256','json','trim',restoreSource)(['journal','config'],
  dir=>cursors[dir==='journal'?'before':dir==='journal/applied'?'applied':'live'],()=>()=>lib,
- message=>{throw Error(message)},(a,v)=>a.push(v));
+ message=>{throw Error(message)},(a,v)=>a.push(v),file=>file==='journal/ipv6-runtime.json'?JSON.stringify(runtime):file==='journal/token'?'12345678-1234-1234-1234-123456789abc':file==='journal/applied/cm2012'?'applied config':null,
+ value=>require('node:crypto').createHash('sha256').update(value).digest('hex'),JSON.parse,value=>value.trim());
  return cursors.live.db;
 }
 regression('restore rejects every failed required UCI boundary',()=>{
@@ -268,5 +274,182 @@ regression('restore rejects every failed required UCI boundary',()=>{
   assert.throws(()=>restoreFixture(fail),undefined,fail+' accepted');
  const restored=restoreFixture(null);assert.equal(restored.network.lan.device,'ap0');
  assert.equal(restored.network.owned,undefined);
+});
+
+regression('direct configures a delegated LAN pool without changing IPv4 leases',()=>{
+ const c=fieldCursor();c.db.cm2012_proxy={settings:{'.type':'settings',enabled:'0'}};
+ const checked=lib.validate(args({ipv6_mode:'direct'}));assert.equal(checked.error,undefined);
+ assert.equal(lib.configure(c,checked).error,undefined);
+ assert.equal(c.db.network.wwan6.delegate,'1');
+ assert.equal(c.db.network.lan.ip6assign,'62');assert.equal(c.db.network.lan.ip6hint,'0');
+ assert.deepEqual(c.db.network.lan.ip6class,['wwan6']);
+ assert.equal(c.db.dhcp.lan.ra,'disabled','announcements wait for runtime readiness');
+ assert.equal(c.db.dhcp.lan.dhcpv6,'server');assert.equal(c.db.dhcp.lan.dhcpv6_pd_min_len,'64');
+ assert.equal(c.db.dhcp.lan.ra_default,'0');assert.equal(c.db.dhcp.lan.ra_slaac,'1');
+ assert.equal(c.db.dhcp.lan.max_preferred_lifetime,'5m');assert.equal(c.db.dhcp.lan.max_valid_lifetime,'10m');
+ assert.equal(c.db.dhcp.lan.ra_mininterval,'20');assert.equal(c.db.dhcp.lan.ra_maxinterval,'60');
+ assert.equal(c.db.dhcp.lan.start,'100');assert.equal(c.db.dhcp.lan.limit,'51');
+ const forward=Object.values(c.db.firewall).find(v=>v.cm2012_direct6==='1');
+ assert.equal(forward.family,'ipv6');assert.equal(forward.src,'lan');assert.equal(forward.dest,'wan');
+});
+regression('direct reapplies idempotently and restores its LAN fields on uplink and off',()=>{
+ for(const next of ['uplink','off']) {
+  const c=fieldCursor();c.db.cm2012_proxy={settings:{'.type':'settings',enabled:'0'}};
+  const original=structuredClone(c.db.dhcp.lan);
+  assert.equal(lib.configure(c,lib.validate(args({ipv6_mode:'direct'}))).error,undefined);
+  const applied=structuredClone(c.db);
+  assert.equal(lib.configure(c,lib.validate(args({ipv6_mode:'direct'}))).error,undefined);
+  assert.deepEqual(c.db,applied);
+  c.db.dhcp.lan.user_note='preserve';
+  assert.equal(lib.configure(c,lib.validate(args({ipv6_mode:next}))).error,undefined);
+  assert.deepEqual(c.db.dhcp.lan,{...original,user_note:'preserve'});
+  assert.equal(c.db.network.lan.ip6assign,undefined);
+  assert.ok(!Object.values(c.db.firewall).some(v=>v.cm2012_direct6==='1'));
+ }
+});
+regression('direct rejects active or unreadable proxy configuration before mutation',()=>{
+ for(const enabled of ['1',null]) {
+  const c=fieldCursor();if(enabled!==null)c.db.cm2012_proxy={settings:{'.type':'settings',enabled}};
+  const before=structuredClone(c.db);
+  const checked=lib.validate(args({ipv6_mode:'direct'}));assert.equal(checked.error,undefined);
+  assert.ok(lib.configure(c,checked).error);assert.deepEqual(c.db,before);
+ }
+});
+regression('direct refuses an unowned LAN allocation or RA configuration',()=>{
+ for(const edit of [c=>c.db.network.lan.ip6assign='64',c=>c.db.dhcp.lan.ra='server']) {
+  const c=fieldCursor();c.db.cm2012_proxy={settings:{'.type':'settings',enabled:'0'}};edit(c);
+  const before=structuredClone(c.db);
+  assert.ok(lib.configure(c,lib.validate(args({ipv6_mode:'direct'}))).error);assert.deepEqual(c.db,before);
+ }
+});
+regression('direct status requires an actual current-class /62 pool and published gate generation',()=>{
+ const selection={mode:'direct',parent:'wwan',child:'wwan6',device:'wlan0',lan_device:'br-lan',owned:true,direct_ready:true};
+ const parent={up:true,l3_device:'wlan0'};
+ const child={up:true,proto:'dhcpv6',l3_device:'wlan0',
+  'ipv6-address':[{address:'2001:db8:100::2',mask:64,preferred:300,valid:600}],
+  'ipv6-prefix':[{address:'2001:db8:100:8::',mask:62,class:'wwan6',preferred:300,valid:600,
+   assigned:{lan:{address:'2001:db8:100:8::',mask:62}}}],
+  route:[{target:'::',mask:0,nexthop:'fe80::1'}]};
+ const pool={address:'2001:db8:100:8::',mask:62,preferred:300,valid:600,
+  'local-address':{address:'2001:db8:100:8::1',mask:62}};
+ const lan={up:true,l3_device:'br-lan','ipv6-prefix-assignment':[pool]};
+ assert.equal(lib.ipv6_status(selection,parent,child,()=>true,lan).state,'direct');
+ for(const edit of [{mask:64},{preferred:0},{address:'2001:db8:200:8::'}, {'local-address':null}]) {
+  assert.equal(lib.ipv6_status(selection,parent,child,()=>true,{...lan,'ipv6-prefix-assignment':[{...pool,...edit}]}).state,'waiting_prefix');
+ }
+ assert.equal(lib.ipv6_status(selection,parent,{...child,'ipv6-prefix':[{...child['ipv6-prefix'][0],class:'wan6'}]},()=>true,lan).state,'waiting_prefix');
+ assert.equal(lib.ipv6_status(selection,parent,child,()=>true,{...lan,l3_device:'ap0'}).state,'waiting_prefix');
+ assert.equal(lib.ipv6_status({...selection,direct_ready:false},parent,child,()=>true,lan).state,'blocked');
+ assert.equal(lib.ipv6_status(selection,parent,child,()=>false,lan).state,'waiting_uplink');
+ const expanded={...pool,address:'2001:0DB8:0100:0008:0000:0000:0000:0000'};
+ assert.equal(lib.ipv6_status(selection,parent,child,()=>true,{...lan,'ipv6-prefix-assignment':[expanded]}).state,'direct');
+});
+
+
+regression('RPC commits DHCP changes and aborts if the direct DHCP commit fails',()=>{
+ const c=fieldCursor();c.db.cm2012_proxy={settings:{'.type':'settings',enabled:'0'}};
+ const {plugin,commands}=rpcFixture({commit:'dhcp'},c);
+ const result=plugin.apply.call({args:{...rpcArgs,eth_role:'lan',uplink:'wifi',upstream_ssid:'upstream',upstream_key:'secret123',ipv6_mode:'direct'}});
+ assert.ok(result.error);assert.ok(commands.some(command=>command.includes(' abort')));
+});
+
+
+regression('runtime RA changes are owned, preserve DNS additions and restore through rollback',()=>{
+ const c=fieldCursor();c.db.cm2012_proxy={settings:{'.type':'settings',enabled:'0'}};
+ lib.configure(c,lib.validate(args({ipv6_mode:'direct'})));
+ assert.equal(typeof lib.ipv6_ra_plan,'function');
+ const before=structuredClone(c.db.dhcp.lan);
+ const plan=lib.ipv6_ra_plan(c,'server','fe80::1234');
+ lib.ipv6_ra_apply(c,plan);
+ assert.equal(c.db.dhcp.lan.ra,'server');assert.equal(c.db.dhcp.lan.cm2012_ipv6_ra,'server');
+ assert.deepEqual(c.db.dhcp.lan.dns,['fe80::1234']);
+ const current={...c.db.dhcp.lan,dns:['fe80::1234','2001:db8::53']};
+ const applied=structuredClone(before);
+ lib.ipv6_runtime_applied(applied,current,plan);
+ const changes=lib.restore_diff({lan:{'.type':'dhcp',ra:'disabled'}},{lan:applied},{lan:current});
+ assert.ok(changes.some(v=>v.option==='ra'&&v.value==='disabled'));
+ assert.deepEqual(changes.find(v=>v.option==='dns').value,['2001:db8::53']);
+ const pause=lib.ipv6_ra_plan(c,'disabled');lib.ipv6_ra_apply(c,pause);
+ assert.equal(c.db.dhcp.lan.dhcpv6,'server','RA withdrawal must preserve IA_PD service');
+ c.db.dhcp.lan.ra='relay';
+ assert.throws(()=>lib.ipv6_ra_plan(c,'server','fe80::1234'));
+});
+regression('direct to uplink removes only the owned runtime DNS address',()=>{
+ const c=fieldCursor();c.db.cm2012_proxy={settings:{'.type':'settings',enabled:'0'}};
+ lib.configure(c,lib.validate(args({ipv6_mode:'direct'})));
+ assert.equal(typeof lib.ipv6_ra_plan,'function');
+ lib.ipv6_ra_apply(c,lib.ipv6_ra_plan(c,'server','fe80::1234'));
+ c.db.dhcp.lan.dns.push('2001:db8::53');
+ assert.equal(lib.configure(c,lib.validate(args({ipv6_mode:'uplink'}))).error,undefined);
+ assert.equal(c.db.dhcp.lan.ra,'disabled');assert.deepEqual(c.db.dhcp.lan.dns,['2001:db8::53']);
+ assert.equal(c.db.dhcp.lan.cm2012_ipv6_dns,undefined);
+});
+
+
+regression('network writer lock covers render, commits and the applied snapshot',()=>{
+ const c=fieldCursor();c.db.cm2012_proxy={settings:{'.type':'settings',enabled:'0'}};
+ const {plugin,runtime,lifecycle}=rpcFixture({},c);
+ for(const method of ['set','commit']) {
+  const original=c[method];c[method]=(...args)=>{assert.ok(runtime.dirs.has('/tmp/cm2012-wifi/apply.lock'),'render and commit must hold writer ownership');return original(...args)};
+ }
+ assert.ok(plugin.apply.call({args:{...rpcArgs,eth_role:'lan',uplink:'wifi',upstream_ssid:'upstream',upstream_key:'secret123',ipv6_mode:'direct'}}).token);
+ assert.deepEqual(lifecycle,[true],'the applied snapshot must still hold writer ownership');
+ assert.equal(runtime.dirs.has('/tmp/cm2012-wifi/apply.lock'),false);
+});
+
+
+regression('rollback recognizes only the journal token and generation runtime RA writes',()=>{
+ const before={ra:'disabled',cm2012_ipv6_ra:'disabled',dns:null,cm2012_ipv6_dns:null};
+ const after={ra:'server',cm2012_ipv6_ra:'server',dns:['fe80::1234'],cm2012_ipv6_dns:'fe80::1234'};
+ const record={generation:require('node:crypto').createHash('sha256').update('applied config').digest('hex'),
+  token:'12345678-1234-1234-1234-123456789abc',before,after};
+ const restored=restoreFixture(null,record);
+ assert.equal(restored.dhcp.lan.ra,'disabled');
+ assert.deepEqual(restored.dhcp.lan.dns,['2001:db8::53']);
+ for(const invalid of [{...record,token:'wrong'},{...record,generation:'wrong'}])
+  assert.equal(restoreFixture(null,invalid).dhcp.lan.ra,'server','foreign writes cannot be claimed by a journal');
+});
+
+regression('active PD must explicitly assign the exact LAN /62',()=>{
+ const s={child:'wwan6',lan_device:'br-lan'};
+ const pool={address:'2001:db8:100:8::',mask:62,preferred:300,valid:600,
+  'local-address':{address:'2001:db8:100:8::1'}};
+ const lan={up:true,l3_device:'br-lan','ipv6-prefix-assignment':[pool]};
+ const pd={address:'2001:db8:100::',mask:56,class:'wwan6',preferred:300,valid:600};
+ for(const assigned of [undefined,{}, {lan:{address:pool.address,mask:64}},
+  {lan:{address:'2001:db8:100:c::',mask:62}}])
+  assert.equal(lib.ipv6_pool(s,{'ipv6-prefix':[{...pd,assigned}]},lan),null);
+ assert.ok(lib.ipv6_pool(s,{'ipv6-prefix':[{...pd,assigned:{lan:{address:pool.address,mask:62}}}]},lan));
+});
+regression('direct uplink changes update the owned baseline and restore original LAN',()=>{
+ const c=fieldCursor();c.db.cm2012_proxy={settings:{'.type':'settings',enabled:'0'}};
+ const original=structuredClone(c.db.network.lan);
+ assert.equal(lib.configure(c,lib.validate(args({ipv6_mode:'direct'}))).error,undefined);
+ assert.equal(lib.configure(c,lib.validate(args({ipv6_mode:'direct',eth_role:'wan',uplink:'ethernet'}))).error,undefined);
+ assert.deepEqual(c.db.network.lan.ip6class,['wan6']);
+ assert.equal(lib.configure(c,lib.validate(args({ipv6_mode:'off'}))).error,undefined);
+ assert.equal(c.db.network.lan.ip6class,original.ip6class);
+});
+regression('reapplying direct refuses changed owned fields before any mutation',()=>{
+ for(const edit of [c=>c.db.dhcp.lan.ra='relay',c=>c.db.dhcp.lan.max_valid_lifetime='1h',
+  c=>c.db.network.lan.ip6assign='64',c=>c.db.network.lan.ip6class=['foreign']]) {
+  const c=fieldCursor();c.db.cm2012_proxy={settings:{'.type':'settings',enabled:'0'}};
+  lib.configure(c,lib.validate(args({ipv6_mode:'direct'})));edit(c);
+  const before=structuredClone(c.db);
+  assert.ok(lib.configure(c,lib.validate(args({ipv6_mode:'direct'}))).error);
+  assert.deepEqual(c.db,before);
+ }
+});
+regression('preexisting link-local DNS never becomes project owned, including rotation',()=>{
+ for(const rotate of [false,true]) {
+  const c=fieldCursor();c.db.cm2012_proxy={settings:{'.type':'settings',enabled:'0'}};
+  lib.configure(c,lib.validate(args({ipv6_mode:'direct'})));
+  c.db.dhcp.lan.dns=['fe80::9999'];
+  if(rotate)lib.ipv6_ra_apply(c,lib.ipv6_ra_plan(c,'server','fe80::1234'));
+  lib.ipv6_ra_apply(c,lib.ipv6_ra_plan(c,'server','fe80::9999'));
+  assert.equal(c.db.dhcp.lan.cm2012_ipv6_dns,undefined);
+  lib.configure(c,lib.validate(args({ipv6_mode:'uplink'})));
+  assert.deepEqual(c.db.dhcp.lan.dns,['fe80::9999']);
+ }
 });
 if(failures.length) throw new Error(failures.length+' network regressions failed');

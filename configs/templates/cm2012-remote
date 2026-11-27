@@ -10,7 +10,7 @@ generation() {
 }
 network_ready() {
  [ "$(cat "$state/ready" 2>/dev/null)" = "$(generation)" ] &&
- /usr/libexec/cm2012-network ready
+ /usr/libexec/cm2012-network ready-ipv4
 }
 request() {
  local value

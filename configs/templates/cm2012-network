@@ -5,6 +5,18 @@ umask 077
 config_dir=/etc/config
 journal=/etc/cm2012-transaction
 state=/tmp/cm2012-wifi
+ipv6_runtime() {
+ [ ! -f /usr/libexec/cm2012-ipv6.uc ] || ucode /usr/libexec/cm2012-ipv6.uc "$@"
+}
+ipv6_pause() {
+ local attempt=0
+ # A concurrent runtime writer may briefly own the shared lock.
+ while [ "$attempt" -lt 5 ]; do
+  if ipv6_runtime pause; then return 0; fi
+  attempt=$((attempt+1)); sleep 1
+ done
+ return 1
+}
 prepare() {
  mkdir "$journal" || return 1
  # Incomplete backup is never used to restore live configuration.
@@ -17,6 +29,7 @@ prepare() {
  sync
 }
 restore() {
+ ipv6_runtime freeze || return 1
  [ -f "$journal/prepared" ] || return 1
  for name in cm2012 network dhcp firewall; do [ -f "$journal/$name" ] || return 1; done
  if [ -f "$journal/applied/complete" ]; then
@@ -32,7 +45,18 @@ restore() {
  sync
 }
 finish() {
- rm -rf "$journal" "$state/pending" || return 1
+ # This durable stage means configuration restoration/confirmation has finished.
+ touch "$journal/finishing" || return 1
+ sync || return 1
+ rm -rf "$state/pending" || return 1
+ sync || return 1
+ local thawed=0 attempt=0
+ while [ "$attempt" -lt 5 ]; do
+  if ipv6_runtime thaw; then thawed=1; break; fi
+  attempt=$((attempt+1)); sleep 1
+ done
+ [ "$thawed" = 1 ] || return 1
+ rm -rf "$journal" || return 1
  sync || return 1
  [ ! -x /usr/libexec/cm2012-remote ] || /usr/libexec/cm2012-remote reconcile || return 1
 }
@@ -68,21 +92,31 @@ wait_decision() {
 }
 recover() {
  if [ -d "$journal" ]; then
-  if [ -f "$journal/prepared" ] && [ ! -f "$journal/confirmed" ]; then restore || return 1; fi
+  if [ ! -f "$journal/finishing" ] && [ -f "$journal/prepared" ] && [ ! -f "$journal/confirmed" ]; then restore || return 1; fi
   finish
  fi
 }
-reload_network() {
- [ ! -x /usr/libexec/cm2012-remote ] || /usr/libexec/cm2012-remote suspend || return 1
- # Stop STA/AP before changing bridge membership on the vendor driver.
- /etc/init.d/cm2012-ap stop || return 1
- ifdown lan || return 1
- ubus call network reload >/dev/null || return 1
- CM2012_PROXY_FIREWALL=1 /etc/init.d/firewall restart || return 1
- /etc/init.d/cm2012-ap start || return 1
- /etc/init.d/dnsmasq restart || return 1
+network_step() {
+ local label="$1";shift
+ if "$@"; then echo "cm2012-network: $label ready" >&2;return 0;fi
+ echo "cm2012-network: $label failed" >&2;return 1
 }
-ready() {
+restart_firewall() {
+ # Remote modules remain suspended until finish(), after LAN/AP and DNS recover.
+ CM2012_PROXY_FIREWALL=1 /etc/init.d/firewall restart
+}
+reload_network() {
+ network_step ipv6-pause ipv6_pause || return 1
+ [ ! -x /usr/libexec/cm2012-remote ] || network_step remote-suspend /usr/libexec/cm2012-remote suspend || return 1
+ # Stop STA/AP before changing bridge membership on the vendor driver.
+ network_step ap-stop /etc/init.d/cm2012-ap stop || return 1
+ network_step lan-down ifdown lan || return 1
+ network_step netifd-reload ubus call network reload >/dev/null || return 1
+ network_step firewall-restart restart_firewall || return 1
+ network_step ap-start /etc/init.d/cm2012-ap start || return 1
+ network_step dns-restart /etc/init.d/dnsmasq restart || return 1
+}
+ready_ipv4() {
  local role enabled uplink
  # Distinguish an unreadable package from an absent legacy option.
  uci -q show cm2012 >/dev/null || return 1
@@ -106,7 +140,12 @@ ready() {
  fi
  pidof dnsmasq >/dev/null || return 1
  /sbin/fw3 print >/dev/null 2>&1 || return 1
- if [ "$(uci -q get cm2012.settings.ipv6_mode)" = uplink ]; then
+}
+ready() {
+ ready_ipv4 || return 1
+ local ipv6_mode
+ ipv6_mode=$(uci -q get cm2012.settings.ipv6_mode || echo off)
+ if [ "$ipv6_mode" = uplink ] || [ "$ipv6_mode" = direct ]; then
   /usr/libexec/cm2012-wifi ipv6-firewall-ready || return 1
  fi
 }
@@ -156,6 +195,7 @@ request-rollback) decide rollback && touch "$state/pending/rollback" ;;
 abort) restore && finish ;;
 recover) recover ;;
 ready) ready ;;
+ready-ipv4) ready_ipv4 ;;
 check)
  check_network "$2" "$3"
  # Keep our PID/session reserved until the parent explicitly stops us.

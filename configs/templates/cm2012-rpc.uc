@@ -2,6 +2,7 @@
 import { readfile, open, mkdir, chmod, popen, lsdir, rmdir, rename, unlink } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
+import { sha256 } from 'digest';
 
 const pending = '/tmp/cm2012-wifi/pending';
 const wireless = loadfile('/usr/libexec/cm2012-wireless-lib.uc')();
@@ -9,12 +10,19 @@ const network = loadfile('/usr/libexec/cm2012-network-lib.uc')();
 const journal = '/etc/cm2012-transaction';
 const writer_lock = '/tmp/cm2012-wifi/apply.lock';
 const state_module=loadfile('/usr/libexec/cm2012-state-lib.uc')();
+let writer_handle=null;
 function write(path, value) {
  state_module.atomic_write({open,chmod,rename,unlink},path,value);
 }
 const writer=state_module.create({read:readfile,write,list:lsdir,rmdir,unlink,
  mkdir:function(p){return mkdir(p,0700);}});
+function release_writer() {
+ if (!writer_handle) return true;
+ if (!writer.release(writer_handle)) return false;
+ writer_handle=null;return true;
+}
 function abort_error(message) {
+ if (!release_writer()) return {error:message+' 无法释放网络写入锁，事务记录已保留。'};
  if (system('/usr/libexec/cm2012-network abort') != 0)
   return {error:message + ' 恢复失败，事务记录已保留，请修复后重试恢复。'};
  return {error:message + ' 已恢复全部配置。'};
@@ -66,17 +74,25 @@ function kernel_routed(device,address,gateway) {
  return via && via[1] == gateway && via[2] == device;
 }
 function ipv6_status(c,b) {
- let mode = network.ipv6_mode(c);
- let selection = network.ipv6_selection(mode,c.get('cm2012','settings','uplink') || 'ethernet',
+ let mode=network.ipv6_mode(c);
+ let selection=network.ipv6_selection(mode,c.get('cm2012','settings','uplink') || 'ethernet',
   c.get('cm2012','settings','eth_role') || 'wan');
- let parent = {}, child = {};
- if (mode == 'uplink' && selection.child) {
-  selection.owned = c.get('network',selection.child,'cm2012_ipv6') == '1';
-  selection.blocked = readfile('/tmp/cm2012-wifi/ipv6.blocked') != null;
-  parent = b.call('network.interface.' + selection.parent,'status',{}) || {};
-  child = b.call('network.interface.' + selection.child,'status',{}) || {};
+ let parent={}, child={}, lan={};
+ if ((mode=='uplink' || mode=='direct') && selection.child) {
+  selection.owned=c.get('network',selection.child,'cm2012_ipv6')=='1';
+  selection.blocked=readfile('/tmp/cm2012-wifi/ipv6.blocked')!=null;
+  parent=b.call('network.interface.'+selection.parent,'status',{}) || {};
+  child=b.call('network.interface.'+selection.child,'status',{}) || {};
+  if (mode=='direct') {
+   selection.proxy_active=!c.load('cm2012_proxy') || c.get('cm2012_proxy','settings','enabled')!='0';
+   lan=b.call('network.interface.lan','status',{}) || {};
+   let ready={};try {ready=json(readfile('/tmp/cm2012-wifi/ipv6.direct') || '{}');} catch(e) {}
+   let pool=network.ipv6_pool(selection,child,lan);
+   selection.direct_ready=pool && ready.generation==sha256(readfile('/etc/config/cm2012') || '') &&
+    ready.prefix==pool.address+'/62' && c.get('dhcp','lan','ra')=='server';
+  }
  }
- return network.ipv6_status(selection,parent,child,kernel_routed);
+ return network.ipv6_status(selection,parent,child,kernel_routed,lan);
 }
 return { cm2012: {
  status: { call: function() {
@@ -142,15 +158,15 @@ return { cm2012: {
   let token=trim(readfile('/proc/sys/kernel/random/uuid') || '');
   let handle=writer.acquire('network',token);
   if (!handle) return {error:'网络配置操作忙，请稍后重试。'};
+  writer_handle=handle;
   // 与代理、Tailscale 共用短锁；持久事务建立后由 journal/pending 接管互斥。
   if (lsdir('/etc/cm2012-proxy-transaction') != null || lsdir(journal) != null || !mkdir(pending,0700)) {
-   writer.release(handle);
+   release_writer();
    return {error:'已有网络或代理设置等待确认或恢复。'};
   }
   if (!match(token, /^[a-f0-9-]{36}$/) || system('/usr/libexec/cm2012-network prepare ' + token) != 0) {
-   system('rm -rf /tmp/cm2012-wifi/pending');writer.release(handle);return { error: '无法备份配置，未应用更改。' };
+   system('rm -rf /tmp/cm2012-wifi/pending');release_writer();return { error: '无法备份配置，未应用更改。' };
   }
-  if (!writer.release(handle)) return abort_error('无法释放配置写入锁。');
   let rendered = network.configure(c,cfg);
   if (rendered.error) return abort_error(rendered.error);
   try {
@@ -160,10 +176,11 @@ return { cm2012: {
     ['sta','ssid',a.upstream_ssid], ['sta','key',stakey || ''] ];
    for (let change in changes) if (!c.set('cm2012',change[0],change[1],change[2]))
     return abort_error('配置写入失败。');
-   if (!c.commit('cm2012') || !c.commit('network') || !c.commit('firewall'))
+   if (!c.commit('cm2012') || !c.commit('network') || !c.commit('dhcp') || !c.commit('firewall'))
     return abort_error('配置提交失败。');
    if (!chmod('/etc/config/cm2012',0600)) return abort_error('无法设置配置权限。');
    if (system('/usr/libexec/cm2012-network snapshot') != 0) return abort_error('无法记录已应用配置。');
+   if (!release_writer()) return abort_error('无法释放配置写入锁。');
    if (system('/usr/libexec/cm2012-network transaction </dev/null >/tmp/cm2012-wifi/transaction.log 2>&1 &') != 0)
     return abort_error('无法启动配置事务。');
   } catch (e) { return abort_error('无法保存配置事务。'); }

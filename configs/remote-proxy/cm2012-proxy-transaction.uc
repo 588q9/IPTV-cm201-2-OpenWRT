@@ -20,6 +20,7 @@ function create(ctx) {
    let c=io.config(), checked=lib.request(a,c.revision || '0');
    if(checked.error) {ctx.release();return checked;}
    if(ctx.busy() || io.exists(journal)) {ctx.release();return {error:'已有网络或代理设置等待确认。'};}
+   if(checked.enabled=='1' && io.ipv6_mode && io.ipv6_mode()=='direct') {ctx.release();return {error:'请先切回仅盒子自身 IPv6，再启用代理。'};}
    // Saving the source is independent of the reversible traffic activation.
    if(checked.subscription_url) {c.subscription_url=checked.subscription_url;io.save(c);io.sync();}
    if(checked.enabled=='1' && !lib.https(c.subscription_url)) {ctx.release();return {error:'请先保存有效的 HTTPS 订阅地址。'};}

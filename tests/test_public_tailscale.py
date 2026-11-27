@@ -54,6 +54,8 @@ start_service
             helper.write_text('printf \'%s\\n\' "$1" >> "$TRACE"; case "$1" in prepare) touch "$READY";; clear|suspend) rm -f "$READY";; esac\n',newline='\n')
             source = source.replace('/usr/bin/ucode /usr/libexec/cm2012-tailscale.uc', 'sh "'+helper.as_posix()+'"')
             source = source.replace('/etc/init.d/cm2012-tailscale', 'init_double')
+            (root/'uuid').write_text('12345678-1234-1234-1234-123456789abc')
+            source = source.replace('/proc/sys/kernel/random/uuid', (root/'uuid').as_posix())
             script = root / 'wrapper.sh'
             prefix = '''
 ucode() { node "$CM_STATE_FIXTURE" --lock "${LOCK%/*}" "$2" "${3:-}" "${4:-}"; }

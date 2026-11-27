@@ -55,6 +55,8 @@ const held=locks.acquire('update',token);
 assert.ok(held);
 assert.equal(locks.acquire('proxy',other),null);
 assert.equal(locks.inherited(token),true);
+assert.equal(locks.delegated(token),true);
+assert.equal(locks.delegated(other),false);
 assert.equal(locks.inherited(other),false);
 assert.equal(locks.inherited(''),false);
 assert.equal(locks.release({owner:'update',token:other}),false);

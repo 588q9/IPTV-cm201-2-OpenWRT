@@ -287,7 +287,8 @@ function writer_factory(io) {
   return handle;
  }
  function inherited(token) {return held_by('update',token);}
- return {acquire,release,held_by,inherited};
+ function delegated(token) {let current=record();return !!current && valid(current.owner,token) && current.token==token;}
+ return {acquire,release,held_by,inherited,delegated};
 }
 const writer=writer_factory({read:readfile,list:lsdir,unlink,rmdir,
  mkdir:function(p){return mkdir(p,0700);},write:function(p,v){write(p,v,0600);}});

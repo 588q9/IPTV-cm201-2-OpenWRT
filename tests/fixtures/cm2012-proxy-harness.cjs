@@ -28,3 +28,9 @@ function os(){const files={'/etc/config/cm2012_proxy':'old-uci'},dirs=new Set(),
  return io;
 }
 module.exports={lib,factory,env,subscription,rules,os};
+if(require.main===module && process.argv[2]==='--disabled-reconcile') {
+ const io=os(),target=process.argv[3],fs=require('node:fs');
+ io.run=args=>{if(args[0]==='/sbin/fw3'&&args[1]==='reload')fs.appendFileSync(target,'withdrawn\n');return true};
+ const result=factory.create(io,lib).reconcile();
+ if(result.error)throw Error(result.error);
+}

@@ -7,11 +7,14 @@ case "$action" in status) exec /usr/bin/ucode /usr/libexec/cm2012-tailscale.uc s
 # The root-only incremental installer already owns the shared writer lock.
 if [ "$action" = clear ] && [ "${CM2012_NETWORK_UPDATE_LOCK:-0}" = 1 ]; then
  ucode /usr/libexec/cm2012-runtime.uc lock-inherited "${CM2012_NETWORK_UPDATE_TOKEN:-}" || exit 1
+ export CM2012_IPV6_WRITER_TOKEN="$CM2012_NETWORK_UPDATE_TOKEN"
  exec /usr/bin/ucode /usr/libexec/cm2012-tailscale.uc clear
 fi
 case "$action" in prepare|reconcile|suspend|clear|login) ;; *) echo 'usage: cm2012-tailscale status|reconcile|suspend|login' >&2; exit 2 ;; esac
 mkdir -p /tmp/cm2012-wifi || exit 1
 owner=$(ucode /usr/libexec/cm2012-runtime.uc lock-acquire tailscale) || { echo '网络配置操作忙，请稍后重试。' >&2; exit 1; }
+CM2012_IPV6_WRITER_TOKEN=$owner
+export CM2012_IPV6_WRITER_TOKEN
 release_lock() { ucode /usr/libexec/cm2012-runtime.uc lock-release tailscale "$owner"; }
 trap 'release_lock || true' EXIT HUP INT TERM
 if [ "$action" = login ]; then

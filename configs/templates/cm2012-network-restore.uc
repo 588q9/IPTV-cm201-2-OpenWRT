@@ -1,5 +1,7 @@
 'use strict';
 import { cursor } from 'uci';
+import { readfile } from 'fs';
+import { sha256 } from 'digest';
 const root = ARGV[0], config_dir = ARGV[1];
 const lib = loadfile((ARGV[2] || '/usr/libexec') + '/cm2012-network-lib.uc')();
 let before = cursor(root,root + '/save-before'), applied = cursor(root + '/applied',root + '/save-applied');
@@ -22,9 +24,16 @@ function sections(c,config) {
  }
  return result;
 }
+let runtime=null;
+try {
+ let record=json(readfile(root+'/ipv6-runtime.json') || 'null');
+ if (record && record.token==trim(readfile(root+'/token') || '') &&
+     record.generation==sha256(readfile(root+'/applied/cm2012') || '')) runtime=record;
+} catch(error) {}
 let plans = [];
 for (let config in ['cm2012','network','dhcp','firewall']) {
  let old=sections(before,config), changed=sections(applied,config), current=sections(live,config);
+ if (config=='dhcp' && runtime) lib.ipv6_runtime_applied(changed.lan,current.lan,runtime);
  let changes = lib.restore_diff(old,changed,current);
  push(plans,{config,old,changed,current,changes});
 }
