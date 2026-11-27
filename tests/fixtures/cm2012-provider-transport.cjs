@@ -17,9 +17,8 @@ const globals = {
     trim: value => value.replace(/^[ \t\r\n\v\f]+|[ \t\r\n\v\f]+$/g, ''),
     replace: (value, pattern, replacement) => value.replace(pattern, replacement), sha256,
 };
-const translate = source => source.replaceAll('[[:cntrl:]]', '[\\x00-\\x1f\\x7f]')
-    .replace(/for\(let (\w+) in /g, 'for(let $1 of ').replace(/\b0([0-7]{3})\b/g, '0o$1');
-const lib = new Function(...Object.keys(globals), translate(production('cm2012-proxy-lib.uc')))(...Object.values(globals));
+const {createLoader,translate}=require('./ucode-loader.cjs');
+const lib=createLoader(globals)('/usr/libexec/cm2012-proxy-lib.uc');
 assert.equal(typeof lib.github_rule_api, 'function', 'GitHub rule fallback requires the production URL mapper');
 const raw = 'https://raw.githubusercontent.com/Example-Org/Repo.Name/Main_1/rules/Classical.list';
 const api = 'https://api.github.com/repos/Example-Org/Repo.Name/contents/rules/Classical.list?ref=Main_1';
@@ -68,9 +67,7 @@ for (const [setting, expected] of [[undefined, false], ['0', false], ['1', true]
         () => ({load: () => true, get: (name, section, option) => option === 'github_rule_api' ? setting : undefined}), globals.die);
     assert.equal(config().github_rule_api, expected, 'API metadata egress requires an explicit UCI opt-in');
 }
-assert.ok(nativeSource.includes('function provider_cache_now('), 'the native bounded cache helpers are required');
-const nativeBody = nativeSource.slice(nativeSource.indexOf('function write('), nativeSource.indexOf('function remove_tree(')) +
-    nativeSource.slice(nativeSource.indexOf('function provider_cache_now('), nativeSource.indexOf('function firewall('));
+const nativeBody=nativeSource.slice(nativeSource.indexOf('function fetch('),nativeSource.indexOf('function firewall('));
 const root = '/etc/cm2012-proxy', state = '/tmp/cm2012-proxy', directory = state + '/provider-cache';
 const body = 'DOMAIN-SUFFIX,example.org\n';
 function harness(responses = []) {
@@ -110,6 +107,10 @@ function harness(responses = []) {
             throw Error('unexpected command');
         },
     };
+    const load=createLoader(globals);
+    const stateModule=load('/usr/libexec/cm2012-state-lib.uc');
+    runtime.write=(file,value)=>stateModule.atomic_write(runtime,file,value);
+    runtime.provider_cache=load('/usr/libexec/cm2012-provider-cache.uc').create(runtime,state);
     const fetch = new Function(...Object.keys(runtime), translate(nativeBody) + ';return fetch;')(...Object.values(runtime));
     const cacheEntries = () => [...files.keys()].filter(file => file.startsWith(directory + '/') && file.endsWith('.body'));
     const cleanWork = () => assert.ok(![...files.keys()].some(file => /^\/etc\/cm2012-proxy\/(subscription\.url|download\.(yaml|json))(\.new)?$/.test(file)), 'work files must be cleaned');

@@ -13,6 +13,17 @@ sys.path.insert(0, str(ROOT / 'tools'))
 
 
 class OptimizationTests(unittest.TestCase):
+    def test_runtime_contract_and_all_module_mappings(self):
+        from cm2012.runtime import runtime_files
+        files=runtime_files(ROOT)
+        for name in ('cm2012-state-lib.uc','cm2012-process-lib.uc','cm2012-runtime.uc',
+                     'cm2012-ipv4-lib.uc','cm2012-uci-diff.uc','cm2012-proxy-transaction.uc',
+                     'cm2012-proxy-subscription.uc','cm2012-proxy-guard.uc','cm2012-provider-cache.uc'):
+            self.assertIn('usr/libexec/'+name,files)
+        result=subprocess.run(['node',str(ROOT/'tests/fixtures/cm2012-runtime.cjs')],
+                              capture_output=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
     def test_unsupported_python_explains_interpreter_without_device_access(self):
         spec = importlib.util.spec_from_file_location('optimization_cli', ROOT/'tools/project.py')
         entry = importlib.util.module_from_spec(spec)
@@ -46,6 +57,7 @@ state=$1
 generation() { echo current; }
 ready=0
 network_ready() { [ "$ready" = 1 ]; }
+ucode() { drain_locked; }
 modules() { echo "$1" >>"$state/calls"; }
 request
 drain
@@ -64,7 +76,49 @@ test ! -e "$state/remote.pending"
 request
 modules() { return 1; }
 if drain; then exit 8; fi
+test -f "$state/remote.active"
+''')
+
+    def test_ap_reload_does_not_start_when_stop_failed(self):
+        source=(ROOT/'configs/templates/cm2012-ap').read_text(encoding='utf-8')
+        observed=self.shell(source, '''
+stop() { echo stopped; return 1; }
+start() { echo started; }
+if reload_service; then exit 8; fi
+if restart; then exit 8; fi
+''')
+        self.assertEqual(observed.splitlines(),['stopped','stopped'])
+
+    def test_remote_keeps_a_request_arriving_during_reconcile(self):
+        source=(ROOT/'configs/templates/cm2012-remote').read_text(encoding='utf-8').split('\ncase "${1:-}"',1)[0]
+        self.shell(source, '''
+state=$1
+generation() { echo current; }
+network_ready() { return 0; }
+ucode() { drain_locked; }
+modules() { request; }
+request
+drain
 test -f "$state/remote.pending"
+modules() { return 0; }
+drain
+test ! -e "$state/remote.pending"
+test ! -e "$state/remote.active"
+''')
+
+    def test_ready_rejects_stale_marker_when_enabled_ap_is_dead(self):
+        source=(ROOT/'configs/templates/cm2012-network').read_text(encoding='utf-8').split('\ncase ',1)[0]
+        source=source.replace('/sbin/fw3 print','true')
+        self.shell(source, '''
+state=$1
+printf current >"$state/ready"
+uci() { case "$*" in *eth_role*) echo wan;; *ap.enabled*) echo 1;; *uplink*) echo ethernet;; *ipv6_mode*) echo off;; esac; }
+ap=0
+ubus() { case "$*" in *hostapd.ap0*) [ "$ap" = 1 ] && echo ENABLED;; *) echo '{"up": true}';; esac; }
+pidof() { return 0; }
+if ready; then exit 8; fi
+ap=1
+ready
 ''')
 
     def test_network_rebuild_defers_firewall_callback_and_uses_start(self):

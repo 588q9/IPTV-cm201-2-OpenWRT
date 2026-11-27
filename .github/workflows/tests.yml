@@ -25,5 +25,7 @@ jobs:
       - run: node tests/fixtures/cm2012-proxy.cjs
       - run: node tests/fixtures/cm2012-proxy-ui.cjs
       - run: node tests/fixtures/cm2012-update.cjs
+      - run: node tests/fixtures/cm2012-runtime.cjs
+      - run: node tests/fixtures/cm2012-modules.cjs
       - run: python -m unittest discover -s tests -p "test_public_*.py" -v
       - run: python tools/cm2012/publication.py --ref HEAD

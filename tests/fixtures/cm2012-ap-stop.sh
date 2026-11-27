@@ -4,7 +4,12 @@ functions=$1
 proc_root=$2
 trace=$3
 . "$functions"
-ucode() { echo pause >>"$trace"; }
+ucode() {
+ case "$1" in
+  */cm2012-runtime.uc) node "$CM_PROCESS_FIXTURE" --process "$proc_root" "$2" "${3:-}";;
+  *) echo pause >>"$trace";;
+ esac
+}
 sleep() {
  if [ -f "$proc_root/10/cmdline" ]; then rm "$proc_root/10/cmdline" "$proc_root/10/stat";rmdir "$proc_root/10";fi
 }

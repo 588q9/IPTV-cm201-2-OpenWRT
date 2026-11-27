@@ -5,16 +5,18 @@ lock=/tmp/cm2012-wifi/apply.lock
 action=${1:-status}
 case "$action" in status) exec /usr/bin/ucode /usr/libexec/cm2012-tailscale.uc status ;; esac
 # The root-only incremental installer already owns the shared writer lock.
-if [ "$action" = clear ] && [ "${CM2012_NETWORK_UPDATE_LOCK:-0}" = 1 ] && [ -d "$lock" ]; then
+if [ "$action" = clear ] && [ "${CM2012_NETWORK_UPDATE_LOCK:-0}" = 1 ]; then
+ ucode /usr/libexec/cm2012-runtime.uc lock-inherited "${CM2012_NETWORK_UPDATE_TOKEN:-}" || exit 1
  exec /usr/bin/ucode /usr/libexec/cm2012-tailscale.uc clear
 fi
 case "$action" in prepare|reconcile|suspend|clear|login) ;; *) echo 'usage: cm2012-tailscale status|reconcile|suspend|login' >&2; exit 2 ;; esac
 mkdir -p /tmp/cm2012-wifi || exit 1
-mkdir "$lock" 2>/dev/null || { echo '网络配置操作忙，请稍后重试。' >&2; exit 1; }
-trap 'rmdir "$lock" 2>/dev/null || true' EXIT HUP INT TERM
+owner=$(ucode /usr/libexec/cm2012-runtime.uc lock-acquire tailscale) || { echo '网络配置操作忙，请稍后重试。' >&2; exit 1; }
+release_lock() { ucode /usr/libexec/cm2012-runtime.uc lock-release tailscale "$owner"; }
+trap 'release_lock || true' EXIT HUP INT TERM
 if [ "$action" = login ]; then
  /usr/bin/ucode /usr/libexec/cm2012-tailscale.uc check-login || exit 1
- rmdir "$lock" || exit 1
+ release_lock || exit 1
  trap - EXIT HUP INT TERM
  # Do not publish any subnet during the potentially long interactive login.
  /usr/sbin/tailscale --socket=/var/run/tailscale/tailscaled.sock up --accept-routes=false --accept-dns=false --netfilter-mode=off --advertise-exit-node=false --advertise-routes= --ssh=false --webclient=true || exit 1
@@ -24,12 +26,12 @@ command=$action
 [ "$action" != reconcile ] || command=prepare
 if ! /usr/bin/ucode /usr/libexec/cm2012-tailscale.uc "$command"; then
  # A failed preflight must not leave a daemon forwarding with stale topology.
- rmdir "$lock" 2>/dev/null || true
+ release_lock 2>/dev/null || true
  trap - EXIT HUP INT TERM
  [ "$action" = clear ] || /etc/init.d/cm2012-tailscale stop >/dev/null 2>&1
  exit 1
 fi
-rmdir "$lock" || exit 1
+release_lock || exit 1
 trap - EXIT HUP INT TERM
 case "$action" in
  reconcile)

@@ -1,8 +1,9 @@
 'use strict';
-import { readfile, open, mkdir, chmod, unlink, stat, popen } from 'fs';
+import { readfile, open, mkdir, chmod, unlink, stat, popen, rename } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 const lib = loadfile('/usr/libexec/cm2012-tailscale-lib.uc')();
+const state_module=loadfile('/usr/libexec/cm2012-state-lib.uc')();
 const directory = '/var/run/cm2012-tailscale';
 function pending() {
  for (let dir in ['/etc/cm2012-transaction','/etc/cm2012-proxy-transaction'])
@@ -16,10 +17,7 @@ function settings(c) {
   management_ports:c.get('cm2012_tailscale','main','management_ports') || []};
 }
 function write(path, value) {
- let f = open(path,'w',0600);
- if (!f) die('无法创建 Tailscale 运行配置。');
- let written = f.write(value), closed = f.close();
- if (written != length(value) || !closed || !chmod(path,0600)) die('无法保存 Tailscale 运行配置。');
+ state_module.atomic_write({open,chmod,rename,unlink},path,value);
 }
 function clear(c) {
  unlink(directory + '/ready');

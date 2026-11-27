@@ -32,7 +32,8 @@ class NetworkTests(unittest.TestCase):
             text=text.replace('/usr/libexec/cm2012-ipv6.uc', (root/'ipv6.uc').as_posix())
             functions=root/'functions.sh';functions.write_text(text,encoding='utf-8',newline='\n')
             result=subprocess.run([shell,str(ROOT/'tests/fixtures/cm2012-ap-stop.sh'),functions.as_posix(),
-                                   proc.as_posix(),(root/'trace').as_posix()],capture_output=True,timeout=15)
+                                   proc.as_posix(),(root/'trace').as_posix()],capture_output=True,timeout=25,
+                                  env={**os.environ,'CM_PROCESS_FIXTURE':(ROOT/'tests/fixtures/cm2012-runtime.cjs').as_posix()})
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertIn(b'CM_AP_OWNED_STOP_OK',result.stdout)
 

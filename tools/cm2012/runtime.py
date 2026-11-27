@@ -253,6 +253,11 @@ def runtime_files(root):
     result = merge_files(result, load_templates(root / 'configs/templates', [(source, target, 0o644) for source, target in (
         ('cm2012-wireless-lib.uc', 'usr/libexec/cm2012-wireless-lib.uc'),
         ('cm2012-network-lib.uc', 'usr/libexec/cm2012-network-lib.uc'),
+        ('cm2012-ipv4-lib.uc', 'usr/libexec/cm2012-ipv4-lib.uc'),
+        ('cm2012-uci-diff.uc', 'usr/libexec/cm2012-uci-diff.uc'),
+        ('cm2012-state-lib.uc', 'usr/libexec/cm2012-state-lib.uc'),
+        ('cm2012-process-lib.uc', 'usr/libexec/cm2012-process-lib.uc'),
+        ('cm2012-runtime.uc', 'usr/libexec/cm2012-runtime.uc'),
         ('cm2012-network-restore.uc', 'usr/libexec/cm2012-network-restore.uc'),
         ('cm2012-supplicant.uc', 'usr/libexec/cm2012-supplicant.uc'),
         ('cm2012-rpc.uc', 'usr/share/rpcd/ucode/cm2012'),

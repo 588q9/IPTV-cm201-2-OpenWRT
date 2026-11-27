@@ -31,23 +31,28 @@ modules() {
  done
  return "$result"
 }
-drain() (
- [ -f "$state/remote.pending" ] || return 0
- local expected
- expected=$(cat "$state/remote.pending") || return 1
- if [ "$expected" != "$(generation)" ]; then request; return; fi
- eligible || return 0
- mkdir "$state/remote.lock" 2>/dev/null || return 0
- trap 'rmdir "$state/remote.lock" 2>/dev/null || true' EXIT HUP INT TERM
- [ "$expected" = "$(generation)" ] && eligible || return 0
- modules reconcile || return 1
- if [ "$(cat "$state/remote.pending" 2>/dev/null)" = "$expected" ] &&
-    [ "$expected" = "$(generation)" ] && eligible; then
-  rm -f "$state/remote.pending"
+drain_locked() {
+ # Claim by rename: callbacks arriving during reconciliation retain their request.
+ if [ -f "$state/remote.pending" ]; then
+  mv "$state/remote.pending" "$state/remote.active" || return 1
  fi
-)
+ [ -f "$state/remote.active" ] || return 0
+ local expected
+ expected=$(cat "$state/remote.active") || return 1
+ if [ "$expected" != "$(generation)" ]; then
+  request && rm -f "$state/remote.active"
+  return
+ fi
+ eligible || return 0
+ modules reconcile || return 1
+ if [ "$expected" = "$(generation)" ] && eligible; then
+  rm -f "$state/remote.active"
+ fi
+}
+drain() { ucode /usr/libexec/cm2012-runtime.uc remote-drain; }
 case "${1:-}" in
 suspend) modules suspend ;;
+drain-locked) drain_locked ;;
 reconcile)
  [ "${CM2012_PROXY_FIREWALL:-0}" != 1 ] || exit 0
  request && drain

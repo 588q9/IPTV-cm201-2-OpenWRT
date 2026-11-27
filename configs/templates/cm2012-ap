@@ -4,28 +4,10 @@ STOP=15
 USE_PROCD=1
 # Match both the exact project argv and process start time before signalling.
 _cm_ap_identity() {
- local pid="$1" args role record rest
- case "$pid" in ''|*[!0-9]*) return 1;; esac
- args=$(tr '\000' '\n' 2>/dev/null <"/proc/$pid/cmdline") || return 1
- case "$args" in
-  "$(printf '/bin/sh\n/usr/libexec/cm2012-wifi\nrun')"|"$(printf '/usr/libexec/cm2012-wifi\nrun')") role=worker;;
-  "$(printf '/usr/sbin/hostapd\n/tmp/cm2012-wifi/hostapd.conf')") role=host;;
-  "$(printf '/usr/sbin/wpa_supplicant\n-Dnl80211\n-iwlan0\n-c/tmp/cm2012-wifi/supplicant.conf')") role=sta;;
-  *) return 1;;
- esac
- read -r record 2>/dev/null <"/proc/$pid/stat" || return 1
- rest=${record##*) };set -- $rest
- [ "$#" -ge 20 ] && [ "$1" != Z ] || return 1
- shift 19
- printf '%s:%s' "$role" "$1"
+ ucode /usr/libexec/cm2012-runtime.uc process-identity "$1"
 }
 _cm_ap_processes() {
- local entry pid identity
- for entry in /proc/[0-9]*/cmdline; do
-  pid=${entry#/proc/};pid=${pid%/cmdline}
-  identity=$(_cm_ap_identity "$pid") || continue
-  printf '%s:%s\n' "$pid" "$identity"
- done
+ ucode /usr/libexec/cm2012-runtime.uc process-list
 }
 _cm_ap_has_worker() {
  local entry
@@ -58,6 +40,7 @@ _cm_ap_pause() {
 }
 service_stopped() {
  local attempt=0
+ ucode /usr/libexec/cm2012-runtime.uc process-list >/dev/null || return 1
  _cm_ap_pause || return 1
  # procd deletion is asynchronous. Do not rebuild a bridge while cleanup runs.
  while _cm_ap_has_worker; do
@@ -77,6 +60,9 @@ service_stopped() {
 }
 start_service() {
  local module attempt=0
+ _cm_ap_processes >/dev/null || return 1
+ if _cm_ap_has_worker || _cm_ap_has_children; then return 1; fi
+ _cm_ap_pause || return 1
  for module in cfg80211 hi_sdio_detect wlan_mt7668_sdio; do
   [ -d "/sys/module/$module" ] || insmod "/lib/modules/3.18.24_hi3798mv2x/$module.ko" || return 1
  done
@@ -91,5 +77,6 @@ start_service() {
  procd_set_param term_timeout 20
  procd_close_instance
 }
-reload_service() { stop; start; }
+reload_service() { stop && start; }
+restart() { stop "$@" && start "$@"; }
 service_triggers() { procd_add_reload_trigger cm2012; }

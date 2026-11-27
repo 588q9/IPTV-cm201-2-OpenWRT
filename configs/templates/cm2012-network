@@ -90,6 +90,9 @@ ready() {
  enabled=$(uci -q get cm2012.ap.enabled || echo 1)
  uplink=$(uci -q get cm2012.settings.uplink || echo ethernet)
  [ -s "$state/ready" ] || return 1
+ if [ "$enabled" = 1 ]; then
+  ubus -t 3 call hostapd.ap0 get_status | grep -q 'ENABLED' || return 1
+ fi
  if [ "$role" = lan ]; then
   [ -d /sys/class/net/br-lan/brif/eth0 ] || return 1
   if [ "$enabled" = 1 ]; then [ -d /sys/class/net/br-lan/brif/ap0 ] || return 1; fi

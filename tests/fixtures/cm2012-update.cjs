@@ -13,12 +13,13 @@ let source = fs.readFileSync(path.join(__dirname,'../../tools/cm2012/device/netw
  .replace(/for \(let (\w+) in /g,'for (let $1 of ')
  .replace(/(r\.kind|action|path) in \[([^\]]+)\]/g,'[$2].includes($1)');
 const execute = new Function('ARGV','readfile','open','lstat','readlink','mkdir','rmdir','chmod','rename','unlink','symlink',
- 'sha256','type','length','keys','match','index','split','pop','trim','json','sprintf','die','system','print','exit','substr','push','join',source);
+ 'lsdir','sha256','type','length','keys','match','index','split','pop','trim','json','sprintf','die','system','print','exit','substr','push','join',source);
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 function fixture() {
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'cm2012-update-')),stopped=[],modes=new Map(),links=new Map();
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'cm2012-update-')),stopped=[],modes=new Map(),links=new Map(),running=new Set(),failCommands=new Set();
  const target=p=>path.join(root,p.replace(/^\//,''));
  const write=(p,data,mode=0o600)=>{fs.mkdirSync(path.dirname(target(p)),{recursive:true});fs.writeFileSync(target(p),data,{mode});modes.set(p,mode);};
+ fs.mkdirSync(target('/proc'));
  write('/etc/cm2012-internal-root','CM2012_INTERNAL_OPENWRT25\n');
  write('/tmp/cm2012-build-test/update-policy.json',fs.readFileSync(path.join(__dirname,'../../tools/cm2012/device/update-policy.json'),'utf8'));
  const file=data=>({kind:'file',mode:0o600,sha256:digest(data)});
@@ -27,7 +28,7 @@ function fixture() {
   if(action==='rollback' && !fs.existsSync(target('/tmp/cm2012-build-test/update.json')))
    write('/tmp/cm2012-build-test/update.json',fs.readFileSync(target('/etc/cm2012-network-update/update.json')));
   try {execute([action,'/tmp/cm2012-build-test'],
-   p=>{try{return fs.readFileSync(target(p),'utf8')}catch{return null}},
+   p=>p==='/proc/sys/kernel/random/uuid'?'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa':(()=>{try{return fs.readFileSync(target(p),'utf8')}catch{return null}})(),
    (p,m,mode)=>{try{const fd=fs.openSync(target(p),'w',mode);modes.set(p,mode);return {write:v=>fs.writeSync(fd,v),close:()=>{fs.closeSync(fd);return true}}}catch{return null}},
    p=>{if(links.has(p))return {type:'link',mode:0o777};try{let s=fs.lstatSync(target(p));return {type:s.isSymbolicLink()?'link':s.isDirectory()?'directory':'file',mode:modes.get(p)??(s.mode&0o7777)}}catch{return null}},
    p=>links.get(p)??fs.readlinkSync(target(p)),
@@ -37,14 +38,51 @@ function fixture() {
    (a,b)=>{try{fs.renameSync(target(a),target(b));modes.set(b,modes.get(a));modes.delete(a);return true}catch{return false}},
    p=>{try{fs.unlinkSync(target(p));return true}catch{return false}},
    (a,b)=>{try{fs.symlinkSync(a,target(b));return true}catch{return false}},
+   p=>{try{return fs.readdirSync(target(p))}catch{return null}},
    digest,v=>v===null?'null':Array.isArray(v)?'array':Number.isInteger(v)?'int':typeof v,
    v=>typeof v==='string'||Array.isArray(v)?v.length:Object.keys(v||{}).length,Object.keys,(v,r)=>String(v).match(r),(v,n)=>v.indexOf(n),
-   (v,s)=>v.split(s),a=>a.pop(),v=>v.trim(),JSON.parse,(s,v)=>JSON.stringify(v),
-   m=>{throw new Error(m)},cmd=>{stopped.push(cmd);return 0},()=>{},code=>{throw {exit:code}},
+   (v,s)=>v.split(s),a=>a.pop(),v=>v.trim(),JSON.parse,(s,v)=>s==='%c'?String.fromCharCode(v):JSON.stringify(v),
+   m=>{throw new Error(m)},cmd=>{stopped.push(cmd);if([...failCommands].some(s=>cmd.includes(s)))return 1;if(cmd.includes(' running '))return [...running].some(n=>cmd.includes('/'+n+' running '))?0:1;return 0},()=>{},code=>{throw {exit:code}},
    (s,a,n)=>s.substr(a,n),(a,v)=>a.push(v),(s,a)=>a.join(s));
   } catch(e) {if(e.exit===0)return;throw e;}
  }
- return {root,target,write,file,run,stopped,link(p,t){links.set(p,t)},close(){fs.rmSync(root,{recursive:true,force:true})}};
+ return {root,target,write,file,run,stopped,running,failCommands,link(p,t){links.set(p,t)},close(){fs.rmSync(root,{recursive:true,force:true})}};
+}
+for(const failure of ['live-process','clear-failed','live-guard-child']) {
+ const f=fixture();try {
+  const name='usr/libexec/cm2012-network-lib.uc';
+  f.write('/'+name,'old');f.write('/tmp/cm2012-build-test/payload/'+name,'new');
+  f.write('/etc/init.d/cm2012-mihomo','service');f.write('/usr/libexec/cm2012-proxy','helper');
+  if(failure==='clear-failed') f.failCommands.add('/usr/libexec/cm2012-proxy suspend');
+  else {
+   if(failure==='live-guard-child')f.write('/etc/init.d/cm2012-proxy-guard','service');
+   f.write('/proc/42/cmdline',failure==='live-guard-child'?'ucode\0/usr/libexec/cm2012-proxy-cli.uc\0guard\0':
+    '/usr/bin/mihomo\0-d\0/etc/cm2012-proxy\0-f\0/etc/cm2012-proxy/active.json\0');
+   f.write('/proc/42/stat','42 (mihomo) S '+'0 '.repeat(18)+'123\n');
+  }
+  assert.throws(()=>f.run('install',{[name]:{before:f.file('old'),after:f.file('new')}}),/撤销|进程/);
+  assert.equal(fs.readFileSync(f.target('/'+name),'utf8'),'old');
+  assert.ok(!fs.existsSync(f.target('/etc/cm2012-network-update/prepared')));
+ }finally{f.close()}
+}
+for(const name of ['usr/libexec/cm2012-remote','etc/init.d/cm2012-remote-guard','usr/libexec/cm2012-ipv4-lib.uc']) {
+ const f=fixture();try {
+  f.write('/'+name,'old');f.write('/tmp/cm2012-build-test/payload/'+name,'new');
+  if(name!=='etc/init.d/cm2012-remote-guard')f.write('/etc/init.d/cm2012-remote-guard','service');
+  f.running.add('cm2012-remote-guard');
+  assert.throws(()=>f.run('install',{[name]:{before:f.file('old'),after:f.file('new')}}),/停止/);
+  assert.equal(fs.readFileSync(f.target('/'+name),'utf8'),'old');
+ }finally{f.close()}
+}
+{
+ const f=fixture();try {
+  const name='usr/libexec/cm2012-state-lib.uc';
+  f.write('/'+name,'old');f.write('/tmp/cm2012-build-test/payload/'+name,'new');
+  f.write('/etc/init.d/cm2012-ap','service');f.running.add('cm2012-ap');
+  assert.throws(()=>f.run('install',{[name]:{before:f.file('old'),after:f.file('new')}}),/停止.*AP/);
+  assert.equal(fs.readFileSync(f.target('/'+name),'utf8'),'old');
+  assert.ok(!fs.existsSync(f.target('/etc/cm2012-network-update/prepared')));
+ }finally{f.close()}
 }
 {
  const f=fixture();try {

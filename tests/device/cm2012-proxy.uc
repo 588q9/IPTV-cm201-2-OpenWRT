@@ -36,12 +36,13 @@ print('CM2012_PROXY_POLICY_OK\n');
 // Run the production transaction state machine in real ucode. Every I/O method
 // below is in memory: no downloaded URLs, device files, routes or services change.
 const factory=loadfile('/usr/libexec/cm2012-proxy-service.uc')();
+const state_module=loadfile('/usr/libexec/cm2012-state-lib.uc')();
 function service_io(source) {
  let settings={enabled:'0',revision:'0',subscription_url:'https://example.invalid/sub'},files={},dirs={},fetches=[],clock={now:10};
  files['/etc/config/cm2012_proxy']=sprintf('%J',settings);
  function read(path) {return files[path];}
  function write(path,value) {files[path]=value;}
- return {files,fetches,clock,read,write,
+ let io={files,fetches,clock,read,write,
   exists:function(path){return files[path]!=null || !!dirs[path];},
   mkdir:function(path){if(dirs[path])return false;dirs[path]=true;return true;},
   remove:function(path){files[path]=null;},
@@ -57,6 +58,14 @@ function service_io(source) {
   test:function(path){return true;},run:function(args){return true;},firewall:function(value){},health:function(wait){return true;},
   capture:function(args){return index(args,'rule')>=0?'0: from all lookup local\n5270: from all lookup 52\n32766: from all lookup main\n':'';},
   version:function(){return 'native-fixture';}};
+ let locks=state_module.create({read,write,mkdir:io.mkdir,
+  list:function(path){let result=[];for(let name in keys(files))if(files[name]!=null && index(name,path+'/')==0)push(result,substr(name,length(path)+1));return result;},
+  unlink:function(path){files[path]=null;return true;},
+  rmdir:function(path){if(!dirs[path])return false;dirs[path]=false;return true;}});
+ io.writer_acquire=function(token){return locks.acquire('proxy',token || io.uuid());};
+ io.writer_release=function(handle){return locks.release(handle);};
+ io.writer_owned=function(token){return locks.held_by('proxy',token);};
+ return io;
 }
 for(let provider_maps in [{},{'proxy-providers':null,'rule-providers':null},{'proxy-providers':{},'rule-providers':{}}]) {
  let source=json(sprintf('%J',raw));

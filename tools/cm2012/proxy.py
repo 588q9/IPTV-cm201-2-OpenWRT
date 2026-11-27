@@ -24,6 +24,10 @@ def runtime_files(root) -> dict[str, Entry]:
     files = {
         'cm2012-proxy-lib.uc': 'usr/libexec/cm2012-proxy-lib.uc',
         'cm2012-proxy-service.uc': 'usr/libexec/cm2012-proxy-service.uc',
+        'cm2012-proxy-transaction.uc': 'usr/libexec/cm2012-proxy-transaction.uc',
+        'cm2012-proxy-subscription.uc': 'usr/libexec/cm2012-proxy-subscription.uc',
+        'cm2012-proxy-guard.uc': 'usr/libexec/cm2012-proxy-guard.uc',
+        'cm2012-provider-cache.uc': 'usr/libexec/cm2012-provider-cache.uc',
         'cm2012-proxy-native.uc': 'usr/libexec/cm2012-proxy-native.uc',
         'cm2012-proxy-cli.uc': 'usr/libexec/cm2012-proxy-cli.uc',
         'cm2012-proxy-rpc.uc': 'usr/share/rpcd/ucode/cm2012_proxy',

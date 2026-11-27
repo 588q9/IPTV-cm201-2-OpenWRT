@@ -3,14 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const file = path.join(__dirname, '../../configs/templates/cm2012-network-lib.uc');
-assert.ok(fs.existsSync(file), 'network configuration library is required');
-const source = fs.readFileSync(file, 'utf8');
-const lib = new Function('type','length','match','split','index','int','push','join','json','sprintf','keys','die',source)(
- v=>Array.isArray(v)?'array':v===null?'null':typeof v==='number'?'int':typeof v,
- v=>v.length, (v,r)=>String(v).match(r), (v,s)=>v.split(s), (v,x)=>v.indexOf(x),
- v=>Number.parseInt(v,10), (a,v)=>a.push(v), (s,a)=>a.join(s), JSON.parse,
- (s,n)=>s==='%02X'?n.toString(16).toUpperCase().padStart(2,'0'):s.replace('%d',String(n)),Object.keys, message=>{throw new Error(message)});
+const lib = require('./ucode-loader.cjs').createLoader()('/usr/libexec/cm2012-network-lib.uc');
 function args(edits={}) { return {eth_role:'lan',uplink:'wifi',allow_upstream:'0',
  routes_json:'[]',upstream_sources_json:'[]',...edits}; }
 const route={target:'192.168.60.0/24',gateway:'192.168.50.2',interface:'lan',metric:'10',enabled:'1'};
@@ -132,13 +125,11 @@ function rpcFixture(fail={},c=cursor()) {
  const commands=[];const base=c.set;c.set=(...a)=>fail.set && a[1]===fail.set ? false : base(...a);
  c.commit=p=>p!==fail.commit;
  const originalLoad=c.load;c.load=p=>p!==fail.load && originalLoad(p);
- const plugin=new Function('readfile','open','mkdir','chmod','popen','lsdir','cursor','connect','loadfile',
- 'system','type','length','index','match','trim','sprintf','split','die','keys','push',rpcSource)(
- ()=> '12345678-1234-1234-1234-123456789abc',()=>({write:value=>value.length,close:()=>true}),p=>!(fail.lock && p.endsWith('apply.lock')),()=>true,
- ()=>null,p=>fail.proxy_pending && p==='/etc/cm2012-proxy-transaction'?['prepared']:null,()=>c,()=>({call:()=>({})}),name=>()=>name.includes('network')?lib:{},
- command=>{commands.push(command);return command.includes(' abort')? (fail.abort?1:0):command.includes(' snapshot')?(fail.snapshot?1:0):0},
- v=>Array.isArray(v)?'array':typeof v,v=>v.length,(v,x)=>v.indexOf(x),(v,r)=>v.match(r),v=>v.trim(),
- (f,v)=>JSON.stringify(v),(v,s)=>v.split(s),message=>{throw Error(message)},Object.keys,(a,v)=>a.push(v)).cm2012;
+ const runtime=require('./device-state-io.cjs').stateIO(fail);
+ const globals={...runtime,cursor:()=>c,connect:()=>({call:()=>({})}),popen:()=>null,
+  loadfile:name=>()=>name.includes('network-lib')?lib:name.includes('wireless-lib')?{}:runtime.load(name),
+  system:command=>{commands.push(command);return command.includes(' abort')?(fail.abort?1:0):command.includes(' snapshot')?(fail.snapshot?1:0):0}};
+ const plugin=new Function(...Object.keys(globals),rpcSource)(...Object.values(globals)).cm2012;
  return {plugin,commands};
 }
 const rpcArgs={ssid:'CM2012 test',key:'password123',channel:'153',enabled:'1',uplink:'ethernet',
@@ -180,7 +171,8 @@ regression('legacy clients default to off and preserve an enabled WAN6',()=>{
  assert.equal(plugin.status.call().ipv6.mode,'off');
  const request={...rpcArgs,eth_role:'lan',uplink:'wifi',upstream_ssid:'upstream',upstream_key:'secret123'};
  assert.ok(plugin.apply.call({args:{...request,ipv6_mode:'uplink'}}).token);
- assert.ok(plugin.apply.call({args:request}).token);
+ // A completed transaction has released pending; retain its committed UCI.
+ assert.ok(rpcFixture({},c).plugin.apply.call({args:request}).token);
  assert.equal(c.db.cm2012.settings.ipv6_mode,'uplink');
 });
 regression('explicit invalid and unsupported IPv6 modes are rejected before backup',()=>{

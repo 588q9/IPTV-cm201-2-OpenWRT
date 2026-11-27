@@ -2,20 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const file = path.join(__dirname, '../../configs/remote-proxy/cm2012-proxy-lib.uc');
-assert.ok(fs.existsSync(file), 'production proxy policy library is required');
-// POSIX character class spelling is translated only for the JavaScript harness.
-const lib = new Function('type','length','match','split','index','int','push','join','json','sprintf','keys','die','lc','slice',fs.readFileSync(file,'utf8').replaceAll('[[:cntrl:]]','[\\x00-\\x1f\\x7f]').replace(/for\(let (\w+) in /g,'for(let $1 of '))(
- v=>Array.isArray(v)?'array':v===null?'null':typeof v==='number'?'int':typeof v,
- v=>v?.length??Object.keys(v||{}).length,(v,r)=>String(v).match(r),(v,s)=>v.split(s),(v,x)=>v.indexOf(x),
- v=>Number.parseInt(v,10),(a,v)=>a.push(v),(s,a)=>a.join(s),JSON.parse,
- (s,n)=>s==='%J'?JSON.stringify(n):s==='%c'?String.fromCharCode(n):s.replace('%d',String(n)),Object.keys,m=>{throw new Error(m)},s=>s.toLowerCase(),(a,n)=>a.slice(n));
-const env={lan_device:'br-lan',lan_ip:'192.168.50.1',lan_cidr:'192.168.50.0/24',
- bootstrap:['192.168.1.1'],management:['198.51.100.0/24'],secret:'a'.repeat(64)};
-const subscription={proxies:[{name:'sample',type:'ss',server:'example.test',port:443,cipher:'aes-128-gcm',password:'private'}],
- 'proxy-groups':[{name:'Chosen',type:'select',proxies:['sample']}],rules:['DOMAIN,example.com,Chosen'],
- tun:{'auto-route':true},dns:{listen:'0.0.0.0:53'},'external-controller':'0.0.0.0:9999',secret:'remote',
- script:{code:'malicious'},'external-ui':'/etc'};
+const {lib,factory,env,subscription,rules,os}=require('./cm2012-proxy-harness.cjs');
 const config=lib.compile(subscription,env,{});
 const dnsFallback=config['proxy-groups'].find(g=>g.name==='CM2012-DNS');
 assert.equal(dnsFallback.type,'fallback');
@@ -133,7 +120,6 @@ assert.equal(provided['proxy-providers'].vendor.path,undefined);
 assert.deepEqual(lib.compile(providerSource,nodeHostsEnv,{vendor:{proxies:subscription.proxies}}).hosts['example.test'],['203.0.113.8','198.51.100.9'],'downloaded provider nodes use the same verified local answers');
 assert.throws(()=>lib.compile(providerSource,env,{vendor:{proxies:[{...subscription.proxies[0],'client-key':'/etc/shadow'}]}}));
 assert.throws(()=>lib.compile(subscription,{...env,bootstrap:['127.0.0.1']},{}));
-const rules='0: from all lookup local\n5210: from all fwmark 0x80000/0xff0000 lookup main\n5270: from all lookup 52\n32766: from all lookup main\n32767: from all lookup default\n';
 const plan=lib.policy(env,rules,'');
 assert.ok(plan.every(a=>!a.includes('flush')));
 assert.ok(plan.filter(a=>a[2]==='rule').every(a=>a.includes('iif')&&a.includes('br-lan')));
@@ -188,24 +174,6 @@ assert.equal(lib.worker_command(workerArgs,'update',workerToken),true);
 for(const line of [workerArgs.replace('/usr/libexec/cm2012-proxy','/tmp/usr/libexec/cm2012-proxy'),workerArgs.replace('update\0','transaction\0'),workerArgs+'extra\0',workerArgs.replace(workerToken,'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee'),'/bin/sh\0-c\0'+workerArgs])assert.equal(lib.worker_command(line,'update',workerToken),false,'only the exact worker process may be cancelled');
 console.log('PROXY_BOUNDARIES_OK');
 // The production transaction state machine uses an explicit OS boundary.
-const serviceFile=path.join(__dirname,'../../configs/remote-proxy/cm2012-proxy-service.uc');
-assert.ok(fs.existsSync(serviceFile),'production proxy transaction state machine is required');
-const factory=new Function('type','length','match','split','index','int','push','join','json','sprintf','keys','die',fs.readFileSync(serviceFile,'utf8').replace(/for\(let (\w+) in /g,'for(let $1 of '))(
- v=>Array.isArray(v)?'array':v===null?'null':typeof v==='number'?'int':typeof v,
- v=>v?.length??Object.keys(v||{}).length,(v,r)=>String(v).match(r),(v,s)=>v.split(s),(v,x)=>v.indexOf(x),
- v=>Number.parseInt(v,10),(a,v)=>a.push(v),(s,a)=>a.join(s),JSON.parse,
- (s,n)=>s==='%J'?JSON.stringify(n):s.replace('%d',String(n)),Object.keys,m=>{throw new Error(m)});
-function os(){const files={'/etc/config/cm2012_proxy':'old-uci'},dirs=new Set(),settings={enabled:'0',revision:'0',subscription_url:'https://example.test/sub'},commands=[];let firewall={foreign:{name:'user'}},healthy=true;
- return {files,dirs,settings,commands,get healthy(){return healthy},set healthy(v){healthy=v},now:()=>10,uuid:()=> 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
- exists:p=>Object.hasOwn(files,p)||dirs.has(p),read:p=>files[p]??null,write:(p,v)=>{files[p]=v},remove:p=>{delete files[p]},
- mkdir:p=>{if(dirs.has(p))return false;dirs.add(p);return true},remove_tree:p=>{for(const k of Object.keys(files))if(k.startsWith(p+'/'))delete files[k];dirs.delete(p)},
- copy:(a,b)=>{if(!Object.hasOwn(files,a))return false;files[b]=files[a];return true},sync:()=>true,
- config:()=>({...settings}),save:c=>{Object.assign(settings,c);files['/etc/config/cm2012_proxy']=JSON.stringify(settings)},reload:()=>{},
- restore_config:()=>{Object.assign(settings,{enabled:'0',revision:'0'});return true},
- decision_lock:()=>true,decision_unlock:()=>{},spawn:()=>true,stop_worker:()=>true,ensure_guard:()=>true,env:()=>({...env}),secret:()=>env.secret,fetch:()=>subscription,
- test:()=>true,run:a=>{commands.push(a);return true},capture:a=>a.includes('rule')?rules:'',
- firewall:w=>{for(const [k,v] of Object.entries(firewall))if(v.cm2012_proxy==='1')delete firewall[k];Object.assign(firewall,w)},
- get fw(){return firewall},health:()=>healthy,version:()=> 'v1.19.32'};}
 const io=os(),svc=factory.create(io,lib);
 assert.ok(svc.apply({enabled:'1',expected_revision:'9'}).error);
 const applied=svc.apply({enabled:'1',expected_revision:'0'});assert.equal(applied.timeout,90);
@@ -344,41 +312,52 @@ console.log('PROXY_ASYNC_UPDATE_OK');
 // Exercise the real native cancellation adapter at filesystem/system boundaries.
 function nativeAdapter(){
  const files={},dirs=new Set(),commands=[],controls={killExits:true};
- const nativeFile=path.join(__dirname,'../../configs/remote-proxy/cm2012-proxy-native.uc');
- const source=fs.readFileSync(nativeFile,'utf8').replace(/^import .*;\r?$/mg,'').replace(/\b0([0-7]{3})\b/g,'0o$1').replace(/for\(let (\w+) in /g,'for(let $1 of ');
- const native=new Function('readfile','open','mkdir','chmod','popen','lsdir','stat','unlink','rmdir','rename','lstat','cursor','connect','loadfile','system','replace','trim','type','length','match','split','index','int','push','join','json','sprintf','keys','die',source)(
-  p=>files[p]??null,(p)=>({write:v=>{files[p]=v;return v.length;},close:()=>true}),p=>{if(dirs.has(p))return false;dirs.add(p);return true;},()=>true,s=>{
-   commands.push(s);
-   if (!controls.dnsReply || !s.includes("'drill'")) throw Error('unexpected popen');
-   return {read:()=>controls.dnsReply(s),close:()=>0};
-  },
-  p=>[...new Set(Object.keys(files).filter(k=>k.startsWith(p+'/')).map(k=>k.slice(p.length+1).split('/')[0]))],p=>files[p]!=null?{type:'file',size:files[p].length}:dirs.has(p)?{type:'directory'}:null,
-  p=>{delete files[p];return true;},p=>{dirs.delete(p);return true;},(a,b)=>{files[b]=files[a];delete files[a];return true;},p=>files[p]!=null?{type:'file'}:null,()=>{},()=>{},
-  p=>()=>p.endsWith('lib.uc')?lib:{create:io=>io},s=>{commands.push(s);if(controls.killExits && s.includes("'kill' '-KILL'"))for(const key of Object.keys(files))if(key.startsWith('/proc/123/'))delete files[key];return 0;},(s,r,v)=>s.replace(r,v),s=>s.trim(),
-  v=>Array.isArray(v)?'array':v===null?'null':typeof v==='number'?'int':typeof v,v=>v?.length??Object.keys(v||{}).length,(v,r)=>String(v).match(r),(v,s)=>v.split(s),(v,x)=>v.indexOf(x),
-  v=>Number.parseInt(v,10),(a,v)=>a.push(v),(s,a)=>a.join(s),JSON.parse,(s,n)=>s==='%J'?JSON.stringify(n):s==='%c'?String.fromCharCode(n):s.replace('%d',String(n)),Object.keys,m=>{throw Error(m)});
+ const runtime={
+  readfile:p=>files[p]??null,
+  open:p=>({write:v=>{files[p]=v;return v.length;},close:()=>true,lock:()=>true}),
+  mkdir:p=>{if(dirs.has(p))return false;dirs.add(p);return true;},chmod:()=>true,
+  popen:s=>{commands.push(s);if(!controls.dnsReply || !s.includes("'drill'"))throw Error('unexpected popen');
+   return {read:()=>controls.dnsReply(s),close:()=>0};},
+  lsdir:p=>[...new Set([...Object.keys(files),...dirs].filter(k=>k.startsWith(p+'/')).map(k=>k.slice(p.length+1).split('/')[0]))],
+  stat:p=>files[p]!=null?{type:'file',size:files[p].length}:dirs.has(p)?{type:'directory'}:null,
+  lstat:p=>files[p]!=null?{type:'file',size:files[p].length}:dirs.has(p)?{type:'directory'}:null,
+  unlink:p=>{delete files[p];return true;},rmdir:p=>dirs.delete(p),
+  rename:(a,b)=>{if(files[a]==null)return false;files[b]=files[a];delete files[a];return true;},
+  cursor:()=>{},connect:()=>{},readlink:()=>null,
+  sha256:s=>require('node:crypto').createHash('sha256').update(s).digest('hex'),
+  system:s=>{commands.push(s);if(controls.killExits && s.includes("'kill' '-KILL'"))
+   for(const key of Object.keys(files))if(key.startsWith('/proc/123/'))delete files[key];return 0;}
+ };
+ // Capture only the native I/O boundary; its cache, locking and process dependencies are real modules.
+ const load=require('./ucode-loader.cjs').createLoader(runtime,{
+  '/usr/libexec/cm2012-proxy-service.uc':{create:io=>io}
+ });
+ const native=load('/usr/libexec/cm2012-proxy-native.uc');
  return {native,files,dirs,commands,controls};
 }
+function procStat(pid,name,group=pid,session=group,parent=1){
+ return pid+' ('+name+') S '+parent+' '+group+' '+session+' '+Array(15).fill('0').join(' ')+' 100';
+}
 const cancellation=nativeAdapter(),pidfile='/tmp/cm2012-proxy/update-'+workerToken+'.pid';
-cancellation.files[pidfile]='123';cancellation.files['/proc/123/cmdline']=workerArgs;cancellation.files['/proc/123/stat']='123 (cm2012-proxy) S 1 123 123 0 0 0';
-cancellation.dirs.add('/tmp/cm2012-wifi/apply.lock');cancellation.files['/tmp/cm2012-wifi/apply.lock/proxy-owner']=workerToken;
+cancellation.files[pidfile]='123';cancellation.files['/proc/123/cmdline']=workerArgs;cancellation.files['/proc/123/stat']=procStat(123,'cm2012-proxy');
+cancellation.dirs.add('/tmp/cm2012-wifi/apply.lock');cancellation.files['/tmp/cm2012-wifi/apply.lock/owner']=JSON.stringify({owner:'proxy',token:workerToken});
 cancellation.native.stop_worker('update',workerToken);
 assert.equal(cancellation.commands.filter(s=>s.includes("'kill'")).length,2);assert.equal(cancellation.dirs.has('/tmp/cm2012-wifi/apply.lock'),false);
 const stalledGroup=nativeAdapter();stalledGroup.controls.killExits=false;
-stalledGroup.files[pidfile]='123';stalledGroup.files['/proc/123/cmdline']=workerArgs;stalledGroup.files['/proc/123/stat']='123 (cm2012-proxy) S 1 123 123 0 0 0';
-stalledGroup.files['/proc/124/stat']='124 (fw3) D 123 123 123 0 0 0';
+stalledGroup.files[pidfile]='123';stalledGroup.files['/proc/123/cmdline']=workerArgs;stalledGroup.files['/proc/123/stat']=procStat(123,'cm2012-proxy');
+stalledGroup.files['/proc/124/stat']=procStat(124,'fw3',123,123,123).replace(' S ',' D ');
 assert.equal(stalledGroup.native.stop_worker('update',workerToken),false);
 delete stalledGroup.files[pidfile];delete stalledGroup.files['/proc/123/stat'];delete stalledGroup.files['/proc/123/cmdline'];
 assert.equal(stalledGroup.native.stop_worker('update',workerToken),false,'a surviving child is still owned after the leader trap removes its pidfile');
 delete stalledGroup.files['/proc/124/stat'];
 assert.equal(stalledGroup.native.stop_worker('update',workerToken),true);
 for(const wrong of [workerArgs.replace(workerToken,'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee'),workerArgs.replace('update\0','transaction\0'),'/bin/sh\0-c\0'+workerArgs]){
- const unrelated=nativeAdapter();unrelated.files[pidfile]='123';unrelated.files['/proc/123/cmdline']=wrong;unrelated.files['/proc/123/stat']='123 (cm2012-proxy) S 1 123 123 0 0 0';
+ const unrelated=nativeAdapter();unrelated.files[pidfile]='123';unrelated.files['/proc/123/cmdline']=wrong;unrelated.files['/proc/123/stat']=procStat(123,'cm2012-proxy');
  unrelated.native.stop_worker('update',workerToken);assert.equal(unrelated.commands.length,0,'never kill a reused PID or a different worker');
 }
-const notLeader=nativeAdapter();notLeader.files[pidfile]='123';notLeader.files['/proc/123/cmdline']=workerArgs;notLeader.files['/proc/123/stat']='123 (cm2012-proxy) S 1 100 100 0 0 0';
+const notLeader=nativeAdapter();notLeader.files[pidfile]='123';notLeader.files['/proc/123/cmdline']=workerArgs;notLeader.files['/proc/123/stat']=procStat(123,'cm2012-proxy',100);
 notLeader.native.stop_worker('update',workerToken);assert.equal(notLeader.commands.length,0);
-const parallelHealth=nativeAdapter();parallelHealth.files['/proc/self/stat']='456 (ucode) S 1 456 456 0';parallelHealth.files['/etc/cm2012-proxy/active.json']=JSON.stringify(config);parallelHealth.files['/etc/cm2012-proxy/secret']=env.secret;parallelHealth.dirs.add('/sys/class/net/mihomo0');
+const parallelHealth=nativeAdapter();parallelHealth.files['/proc/self/stat']=procStat(456,'ucode');parallelHealth.files['/etc/cm2012-proxy/active.json']=JSON.stringify(config);parallelHealth.files['/etc/cm2012-proxy/secret']=env.secret;parallelHealth.dirs.add('/sys/class/net/mihomo0');
 parallelHealth.native.health(false);
 assert.ok(parallelHealth.commands.some(s=>s.includes("'cm2012-proxy-fetch'") || s.includes("'/usr/libexec/cm2012-proxy-fetch'")),'local API health must use the fixed loopback transport');
 assert.equal(parallelHealth.commands.some(s=>s.includes("'curl'")),false,'periodic health checks must not drain /dev/random through system curl initialization');

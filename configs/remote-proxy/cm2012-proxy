@@ -16,10 +16,7 @@ case "${1:-}" in
   printf '%s' "$$" > "$pidfile"
   cleanup_worker() {
    [ "$(cat "$pidfile" 2>/dev/null)" != "$$" ] || rm -f "$pidfile"
-   if [ "$(cat /tmp/cm2012-wifi/apply.lock/proxy-owner 2>/dev/null)" = "$token" ]; then
-    rm -f /tmp/cm2012-wifi/apply.lock/proxy-owner
-    rmdir /tmp/cm2012-wifi/apply.lock 2>/dev/null || true
-   fi
+   ucode /usr/libexec/cm2012-runtime.uc lock-release proxy "$token" 2>/dev/null || true
   }
   trap cleanup_worker EXIT
   trap 'exit 143' HUP INT TERM

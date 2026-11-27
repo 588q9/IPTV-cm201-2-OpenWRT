@@ -1,42 +1,11 @@
 'use strict';
+const address=loadfile('/usr/libexec/cm2012-ipv4-lib.uc')();
+const diff=loadfile('/usr/libexec/cm2012-uci-diff.uc')();
+const ipv4=address.ipv4,cidr=address.cidr,subnet=address.subnet,installed=address.installed;
+const project_forward=diff.project_forward,restore_diff=diff.restore_diff,section_key=diff.section_key;
 // Keep validation and UCI rendering independent of RPC and service execution.
 function member(values, value) { return index(values, value) >= 0; }
 function list(value) { return type(value) == 'array' ? value : value ? [value] : []; }
-function ipv4(value) {
- if (type(value) != 'string' || !match(value, /^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$/)) return null;
- let parts = split(value, '.'), n = 0;
- for (let i = 0; i < 4; i++) {
-  let part = int(parts[i]); if (part > 255) return null; n = n * 256 + part;
- }
- return n;
-}
-function cidr(value) {
- if (type(value) != 'string') return null;
- let parts = split(value, '/');
- if (length(parts) != 2 || !match(parts[1], /^([1-9]|[12][0-9]|3[0-2])$/)) return null;
- let address = ipv4(parts[0]), prefix = int(parts[1]), block = 1;
- if (address == null) return null;
- for (let p = prefix; p < 32; p++) block *= 2;
- if (address % block != 0) return null;
- return { address, prefix, block };
-}
-function subnet(address, netmask) {
- // Accept both legacy ipaddr/netmask and the standard CIDR address form.
- let parts = split(address || '', '/'), n = ipv4(parts[0]), mask = ipv4(netmask || '255.255.255.0');
- if (n == null) return null;
- let block = 1, prefix = 32;
- if (length(parts) == 2) {
-  if (!match(parts[1], /^([1-9]|[12][0-9]|3[0-2])$/)) return null;
-  prefix = int(parts[1]); for (let p = prefix; p < 32; p++) block *= 2;
- } else {
-  while (prefix > 0 && 4294967296 - block != mask) { prefix--; block *= 2; }
-  if (!prefix) return null;
- }
- n -= n % block;
- let octets = [];
- for (let i = 0; i < 4; i++) { push(octets, '' + (n % 256)); n = int(n / 256); }
- return octets[3] + '.' + octets[2] + '.' + octets[1] + '.' + octets[0] + '/' + prefix;
-}
 function validate(a) {
  let mode = member(keys(a),'ipv6_mode') ? a.ipv6_mode : 'off';
  if (member(['direct','proxy'],mode)) return {error:'当前版本只支持关闭 IPv6 或启用盒子自身的 IPv6。'};
@@ -68,23 +37,6 @@ function validate(a) {
  }
  if (a.allow_upstream == '1' && !length(sources)) return { error: '允许上游访问时必须指定来源网段。' };
  return { eth_role: a.eth_role, uplink: a.uplink, ipv6_mode: mode, allow_upstream: a.allow_upstream, routes: clean, sources };
-}
-function hex32le(n) {
- let result = '';
- for (let i = 0; i < 4; i++) { result += sprintf('%02X',n % 256); n = int(n / 256); }
- return result;
-}
-function installed(route, device, table) {
- let target = cidr(route.target);
- if (!target || !device) return false;
- let lines = split(table || '', '\n');
- for (let i = 1; i < length(lines); i++) {
-  let f = split(lines[i], /[\t ]+/);
-  if (length(f) >= 8 && f[0] == device && f[1] == hex32le(target.address) &&
-      f[7] == hex32le(4294967296 - target.block) && f[6] == route.metric &&
-      f[2] == hex32le(route.gateway ? ipv4(route.gateway) : 0) && (int(f[3],16) & 1)) return true;
- }
- return false;
 }
 function set(c, config, section, option, value) {
  let ok = value == null ? c.set(config,section,option) : c.set(config,section,option,value);
@@ -139,15 +91,6 @@ function ipv6_selection(mode, uplink, role) {
  if (uplink == 'wifi') return {mode, parent:'wwan', child:'wwan6', device:'wlan0'};
  if (uplink == 'ethernet' && role == 'wan') return {mode, parent:'wan', child:'wan6', device:'eth0'};
  return {mode};
-}
-function project_forward(s) {
- if (s['.type'] != 'forwarding' || s.src != 'lan' || !member(['wan','trusted'],s.dest)) return false;
- if (s.cm2012_ipv6 == '1') return true;
- if (!s['.anonymous'] || s.family != null) return false;
- let options = keys(s);
- for (let i = 0; i < length(options); i++)
-  if (index(options[i],'.') != 0 && !member(['src','dest','family'],options[i])) return false;
- return true;
 }
 function ipv6_conflict(c, selection, lan) {
  let parent = selection.parent, child = selection.child, device = selection.device;
@@ -330,80 +273,5 @@ function configure(c, cfg) {
  sync_owned(c,'firewall','rule','cm2012_forward_',wanted_rules,['src','dest','src_ip','dest_ip']);
  return {};
  } catch (e) { return {error:'网络配置写入失败。'}; }
-}
-function equal(a,b) {
- if (a == null || b == null) return a == b;
- if (type(a) != type(b)) return false;
- if (type(a) == 'array') {
-  if (length(a) != length(b)) return false;
-  for (let i = 0; i < length(a); i++) if (!equal(a[i],b[i])) return false;
-  return true;
- }
- if (type(a) == 'object') {
-  let names = keys(a), others = keys(b);
-  // UCI indexing metadata is not configuration and may change on edits.
-  for (let i = 0; i < length(names); i++) if (names[i] == '.type' || index(names[i],'.') != 0)
-   if (!equal(a[names[i]],b[names[i]])) return false;
-  for (let i = 0; i < length(others); i++) if (others[i] == '.type' || index(others[i],'.') != 0)
-   if (!equal(a[others[i]],b[others[i]])) return false;
-  return true;
- }
- return a == b;
-}
-function untracked_anonymous(s) { return s['.anonymous'] && s['.type'] != 'zone' && !project_forward(s); }
-function restore_diff(before,applied,current) {
- let result = [], names = keys(before), after_names = keys(applied), untouched = [];
- // Anonymous cfg identifiers change with position. Pair untouched content first.
- for (let i = 0; i < length(names); i++) {
-  let b = before[names[i]];
-  if (!untracked_anonymous(b)) continue;
-  let matches = [];
-  for (let j = 0; j < length(after_names); j++) {
-   let a = applied[after_names[j]];
-   if (a['.anonymous'] && equal(b,a)) push(matches,after_names[j]);
-  }
-  if (length(matches) != 1 || member(untouched,matches[0])) die('Ambiguous anonymous UCI identity; journal retained');
-  push(untouched,matches[0]);
- }
- for (let i = 0; i < length(after_names); i++) {
-  let a = applied[after_names[i]];
-  if (untracked_anonymous(a) && !member(untouched,after_names[i]))
-   die('Unmatched anonymous UCI identity; journal retained');
- }
-
- for (let i = 0; i < length(after_names); i++) if (!member(names,after_names[i])) push(names,after_names[i]);
- for (let i = 0; i < length(names); i++) {
-  let name = names[i], b = before[name], a = applied[name], live = current[name];
-  if ((b && untracked_anonymous(b)) || member(untouched,name) || equal(b,a)) continue;
-  if (!b) {
-   if (equal(live,a)) push(result,{section:name,remove:true});
-   continue;
-  }
-  // Another writer deleted a section that our transaction only edited.
-  if (a && !live) continue;
-  if (!a && live) continue;
-  let options = b ? keys(b) : [], after_options = a ? keys(a) : [];
-  for (let j = 0; j < length(after_options); j++) if (!member(options,after_options[j])) push(options,after_options[j]);
-  for (let j = 0; j < length(options); j++) {
-   let key = options[j];
-   if (key != '.type' && index(key,'.') == 0) continue;
-   let old = b ? b[key] : null, changed = a ? a[key] : null, now = live ? live[key] : null;
-   if (!equal(old,changed) && equal(now,changed)) push(result,{section:name,option:key,value:old == null ? null : old});
-   else if (!equal(old,changed) && type(now) == 'array' && (type(old) == 'array' || type(changed) == 'array')) {
-    let previous = list(old), added = list(changed), merged = [];
-    for (let k = 0; k < length(now); k++)
-     if (!member(added,now[k]) || member(previous,now[k])) push(merged,now[k]);
-    for (let k = 0; k < length(previous); k++)
-     if (!member(added,previous[k]) && !member(merged,previous[k])) push(merged,previous[k]);
-    if (!equal(merged,now)) push(result,{section:name,option:key,value:length(merged) ? merged : null});
-   }
-  }
- }
- return result;
-}
-function section_key(s) {
- if (s['.type'] == 'zone') return '@zone:' + (s.cm2012_zone_id || s.name);
- if (s['.anonymous'] && project_forward(s)) return '@forwarding:' + s.src + ':' + s.dest;
- return s['.name'];
 }
 return { validate, configure, routes, subnet, installed, restore_diff, section_key, ipv6_mode, ipv6_selection, ipv6_status };

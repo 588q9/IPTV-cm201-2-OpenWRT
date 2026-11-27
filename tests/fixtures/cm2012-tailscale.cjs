@@ -76,11 +76,12 @@ const rpcSource=fs.readFileSync(rpcFile,'utf8').replace(/^import .*;$/gm,'')
 function rpcFixture(pending=false) {
  const writes=[],commands=[],db={enabled:'0',allowed_sources:[],management_ports:[]};
  const c={load:()=>true,get:(p,s,o)=>db[o],set:(p,s,o,v)=>{writes.push([o,v]);db[o]=v;return true},commit:()=>true};
- const plugin=new Function('readfile','mkdir','rmdir','stat','cursor','connect','loadfile','system','json','sprintf',
- 'type','length','match','trim','popen',rpcSource)(()=>null,()=>true,()=>true,
- p=>pending&&p==='/etc/cm2012-transaction'?{}:null,()=>c,
- ()=>({call:()=>lan}),()=>()=>lib,cmd=>{commands.push(cmd);return 0},JSON.parse,
- (s,v)=>JSON.stringify(v),v=>Array.isArray(v)?'array':typeof v,v=>v.length,(v,r)=>v.match(r),v=>v.trim(),()=>null).cm2012_tailscale;
+ const runtime=require('./device-state-io.cjs').stateIO();
+ const globals={...runtime,cursor:()=>c,connect:()=>({call:()=>lan}),popen:()=>null,
+  stat:p=>pending&&p==='/etc/cm2012-transaction'?{}:null,
+  loadfile:name=>()=>name.includes('tailscale-lib')?lib:runtime.load(name),
+  system:cmd=>{commands.push(cmd);return 0}};
+ const plugin=new Function(...Object.keys(globals),rpcSource)(...Object.values(globals)).cm2012_tailscale;
  return {plugin,writes,commands};
 }
 const request={args:{enabled:'1',allowed_sources_json:'["100.80.0.2/32"]',management_ports_json:'["22"]'}};

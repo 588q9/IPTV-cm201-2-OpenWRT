@@ -5,6 +5,14 @@ import { readfile } from 'fs';
 let root = ARGV[0];
 if (!match(root,/^\/tmp\/cm2012-build-[a-z0-9]+(\/[a-z0-9-]+)?$/)) die('Isolated test directory required');
 let lib = loadfile((ARGV[1] || '/usr/libexec') + '/cm2012-network-lib.uc')();
+let addresses = loadfile((ARGV[1] || '/usr/libexec') + '/cm2012-ipv4-lib.uc')();
+let diff = loadfile((ARGV[1] || '/usr/libexec') + '/cm2012-uci-diff.uc')();
+if (addresses.ipv4('192.0.2.1') != 3221225985 || addresses.ipv4('192.00.2.1') != null ||
+    addresses.cidr('192.0.2.1/24') != null || addresses.subnet('192.0.2.37/24') != '192.0.2.0/24')
+ die('Extracted IPv4 module contract failed');
+let anon = {'.anonymous':true,'.type':'rule',target:'ACCEPT'}, ambiguous = false;
+try {diff.restore_diff({a:anon,b:anon},{c:anon,d:anon},{});} catch(error) {ambiguous = true;}
+if (!ambiguous) die('Extracted UCI diff accepted ambiguous anonymous identity');
 let route = {target:'192.168.60.0/24',gateway:'192.168.50.2',interface:'lan',metric:'10',enabled:'1'};
 let args = {eth_role:'lan',uplink:'wifi',allow_upstream:'1',routes_json:sprintf('%J',[route]),
  upstream_sources_json:'["192.168.1.0/24"]'};
