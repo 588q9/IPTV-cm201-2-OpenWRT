@@ -99,6 +99,16 @@ function create(ctx) {
   // A tmpfs manifest is never assumed; remove persistent exact intentions first.
   try {ctx.withdraw(false);return {};}catch(e){return {error:'代理规则恢复失败。'};}
  }
+ function complete_disable() {
+  let withdrawn=ctx.suspend(),stopped=true;
+  // Keep the emergency stop attempt even if exact withdrawal failed.
+  try {ctx.cmd(['/etc/init.d/cm2012-mihomo','stop']);}catch(error){stopped=false;}
+  if(withdrawn.error || !stopped) {
+   let message='停用尚未完成，部分接管规则或核心可能仍在，守卫将重试。';
+   ctx.setstate('failed',message);return {error:message};
+  }
+  io.remove(state+'/disable-pending');return {};
+ }
  function disable(a) {
   let before=io.config();if(a.expected_revision!=null && a.expected_revision!=(before.revision||'0'))return {error:'配置版本已变化。'};
   ctx.cancel_update(false);
@@ -108,12 +118,15 @@ function create(ctx) {
    if(io.exists(journal)) {
     if(rollback_internal(false,true).error)die('Rollback failed');c=io.config();
    }
-   c.enabled='0';c.revision=''+(int(c.revision||'0')+1);io.save(c);io.sync();ctx.release();ctx.suspend();ctx.cmd(['/etc/init.d/cm2012-mihomo','stop']);
+   c.enabled='0';c.revision=''+(int(c.revision||'0')+1);
+   io.write(state+'/disable-pending','1');io.save(c);io.sync();ctx.release();
+   let result=complete_disable();if(result.error)return result;
    if(io.exists(journal+'/files-restored'))io.remove_tree(journal);ctx.recover_update(null,false);ctx.stage('idle');return {disabled:true};
   }
   catch(e){ctx.release_safely();return {error:'停用失败，请刷新后重试。'};}
  }
  ctx.alive=alive;
+ ctx.complete_disable=complete_disable;
  ctx.backup=backup;
  ctx.prepare=prepare;
  ctx.rollback_internal=rollback_internal;
