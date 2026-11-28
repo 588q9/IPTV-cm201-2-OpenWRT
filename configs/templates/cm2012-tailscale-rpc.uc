@@ -20,6 +20,11 @@ function status() {
  try { value = json(f.read('all')); } catch (e) {}
  f.close(); return value || {error:'无法读取 Tailscale 状态。'};
 }
+function save_list(c,option,items) {
+ if (length(items)) return c.set('cm2012_tailscale','main',option,items);
+ // libuci cannot store an empty list; an absent option represents no entries.
+ return c.get('cm2012_tailscale','main',option)==null || c.delete('cm2012_tailscale','main',option);
+}
 return {cm2012_tailscale:{
  status:{call:status},
  apply:{args:{enabled:'',allowed_sources_json:'',management_ports_json:''},call:function(request) {
@@ -43,8 +48,8 @@ return {cm2012_tailscale:{
     if (plan.error) result = plan;
     else if (!c.load('cm2012_tailscale') ||
      !c.set('cm2012_tailscale','main','enabled',cfg.enabled) ||
-     !c.set('cm2012_tailscale','main','allowed_sources',cfg.allowed_sources) ||
-     !c.set('cm2012_tailscale','main','management_ports',cfg.management_ports) ||
+     !save_list(c,'allowed_sources',cfg.allowed_sources) ||
+     !save_list(c,'management_ports',cfg.management_ports) ||
      !c.commit('cm2012_tailscale')) result = {error:'无法保存 Tailscale 配置。'};
    }
   } catch (e) { result = {error:'Tailscale 配置失败。'}; }
