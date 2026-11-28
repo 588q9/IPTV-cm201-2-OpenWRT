@@ -67,6 +67,44 @@ function service_io(source) {
  io.writer_owned=function(token){return locks.held_by('proxy',token);};
  return io;
 }
+for(let failure in ['withdraw','stop','route','rule']) {
+ let io=service_io(raw),service=factory.create(io,lib),queued=service.apply({enabled:'1',expected_revision:'0'});
+ if(service.transaction(queued.token).error || service.confirm({token:queued.token}).error)die('Native disable setup failed');
+ io.mkdir('/etc/cm2012-transaction');
+ let firewall=io.firewall,run=io.run,capture=io.capture,fail=true,stops=0,withdrawals=0;
+ io.capture=function(args){return index(args,'-j')>=0?'[{"dst":"default","dev":"mihomo0"}]':capture(args);};
+ io.firewall=function(value){withdrawals++;if(fail && failure=='withdraw')die('Injected withdrawal failure');return firewall(value);};
+ io.run=function(args){
+  if(args[0]=='/etc/init.d/cm2012-mihomo' && args[1]=='stop') {
+   stops++;if(!io.exists('/tmp/cm2012-proxy/disable-pending'))die('Native disable marker missing before stop');
+   if(fail && failure=='stop')return false;
+  }
+  if(fail && args[2]==failure && args[3]=='del')return false;
+  return run(args);
+ };
+ let result=service.disable({expected_revision:'1'}),status=service.status();
+ if(!result.error || result.disabled || io.config().enabled!='0' || io.config().revision!='2' ||
+    !stops || !status.disable_pending || status.state!='failed')die('Native incomplete disable reported success');
+ if((failure=='route' || failure=='rule') && !io.exists('/etc/cm2012-proxy/routes.json'))die('Native failed delete lost exact intentions');
+ fail=false;let before_stops=stops,before_withdrawals=withdrawals;
+ service.guard();status=service.status();
+ if(stops!=before_stops || withdrawals!=before_withdrawals || !status.disable_pending || status.state!='failed')
+  die('Native disable retry ignored pending network transaction');
+ io.remove_tree('/etc/cm2012-transaction');service.guard();status=service.status();
+ if(status.disable_pending || status.state!='disabled' || io.config().revision!='2' || stops!=before_stops+1)
+  die('Native disable retry failed');
+ before_stops=stops;before_withdrawals=withdrawals;service.guard();
+ if(stops!=before_stops || withdrawals!=before_withdrawals)die('Native disabled guard repeated cleanup');
+}
+for(let kind in ['route','rule']) {
+ let io=service_io(raw),service=factory.create(io,lib),queued=service.apply({enabled:'1',expected_revision:'0'});
+ if(service.transaction(queued.token).error || service.confirm({token:queued.token}).error)die('Native absent policy setup failed');
+ let run=io.run,capture=io.capture;
+ io.run=function(args){return args[2]==kind && args[3]=='del'?false:run(args);};
+ io.capture=function(args){return index(args,'-j')>=0?'[]':args[3]=='show' && length(args)>4?'':capture(args);};
+ if(!service.disable({expected_revision:'1'}).disabled)die('Native already absent policy rejected idempotent disable');
+}
+print('CM2012_PROXY_DISABLE_RETRY_NATIVE_OK\n');
 for(let provider_maps in [{},{'proxy-providers':null,'rule-providers':null},{'proxy-providers':{},'rule-providers':{}}]) {
  let source=json(sprintf('%J',raw));
  for(let key,value in provider_maps)source[key]=value;

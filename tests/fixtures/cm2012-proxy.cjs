@@ -208,6 +208,59 @@ assert.equal(pendingDisable.settings.enabled,'0');assert.equal(pendingDisable.ex
 console.log('PROXY_DEADLINE_RECOVERY_OK');
 // Scheduling must perform no remote I/O, and a slow provider cannot own the network lock.
 function activeService(){const io=os(),svc=factory.create(io,lib),a=svc.apply({enabled:'1',expected_revision:'0'});svc.transaction();svc.confirm({token:a.token});return {io,svc};}
+// Emergency disable remains available while networking is pending, but a failed
+// withdrawal or core stop must remain visible and be retried after readiness.
+for(const failure of ['withdraw','stop','route','rule']) {
+ const item=activeService(),originalFirewall=item.io.firewall,originalRun=item.io.run,originalCapture=item.io.capture;
+ item.io.dirs.add('/etc/cm2012-transaction');let markedBeforeStop=false;
+ item.io.run=args=>{if(args[0]==='/etc/init.d/cm2012-mihomo'&&args[1]==='stop')markedBeforeStop=item.io.exists('/tmp/cm2012-proxy/disable-pending');const ok=originalRun(args);return (failure==='stop'&&args[0]==='/etc/init.d/cm2012-mihomo'&&args[1]==='stop')||(args[2]===failure&&args[3]==='del')?false:ok;};
+ item.io.capture=args=>args.includes('-j')?'[{"dst":"default","dev":"mihomo0"}]':originalCapture(args);
+ if(failure==='withdraw')item.io.firewall=()=>{throw Error('injected withdrawal failure');};
+ const result=item.svc.disable({expected_revision:'1'});
+ assert.ok(result.error,'incomplete emergency disable must report failure');assert.notEqual(result.disabled,true);
+ if(failure==='route'||failure==='rule')assert.ok(item.io.exists('/etc/cm2012-proxy/routes.json'),'failed deletion retains exact persistent intentions');
+ assert.equal(item.io.settings.enabled,'0');assert.equal(item.io.settings.revision,'2');
+ assert.equal(item.svc.status().state,'failed');assert.equal(item.svc.status().disable_pending,true);
+ assert.equal(markedBeforeStop,true,'pending cleanup is published before runtime changes');
+ assert.ok(item.io.commands.some(a=>a[0]==='/etc/init.d/cm2012-mihomo'&&a[1]==='stop'),'core stop is attempted even when withdrawal fails');
+ item.io.firewall=originalFirewall;item.io.run=originalRun;item.io.capture=originalCapture;
+ const whilePending=item.io.commands.length;item.svc.guard();
+ assert.equal(item.svc.status().state,'failed');assert.equal(item.svc.status().disable_pending,true);
+ assert.equal(item.io.commands.length,whilePending,'incomplete disable retry waits for the network transaction');
+ item.io.dirs.delete('/etc/cm2012-transaction');
+ item.svc.guard();assert.equal(item.svc.status().state,'disabled');assert.equal(item.svc.status().disable_pending,false);
+ assert.equal(item.io.settings.revision,'2','cleanup retry must not create a new revision');
+ assert.ok(!Object.values(item.io.fw).some(s=>s.cm2012_proxy==='1'));assert.equal(item.io.fw.foreign.name,'user');
+ const commands=item.io.commands.length;item.svc.guard();assert.equal(item.io.commands.length,commands,'normal disabled state must not reload the firewall repeatedly');
+}
+for(const kind of ['route','rule']) {
+ const item=activeService(),run=item.io.run,capture=item.io.capture;
+ item.io.run=args=>args[2]===kind&&args[3]==='del'?false:run(args);
+ item.io.capture=args=>args.includes('-j')?'[]':args[3]==='show'&&args.length>4?'':capture(args);
+ assert.equal(item.svc.disable({expected_revision:'1'}).disabled,true,'already absent exact entries permit idempotent cleanup');
+}
+const unreadablePolicy=activeService(),policyRun=unreadablePolicy.io.run;
+unreadablePolicy.io.run=args=>args[2]==='route'&&args[3]==='del'?false:policyRun(args);
+unreadablePolicy.io.capture=()=>{throw Error('injected policy inspection failure');};
+assert.ok(unreadablePolicy.svc.disable({expected_revision:'1'}).error);
+assert.equal(unreadablePolicy.svc.status().disable_pending,true);
+assert.ok(unreadablePolicy.io.exists('/etc/cm2012-proxy/routes.json'),'an unreadable kernel state cannot prove absence');
+const supersededDisable=activeService(),supersededFirewall=supersededDisable.io.firewall;
+supersededDisable.io.firewall=()=>{throw Error('injected withdrawal failure');};
+assert.ok(supersededDisable.svc.disable({expected_revision:'1'}).error);
+supersededDisable.io.firewall=supersededFirewall;
+const reenabled=supersededDisable.svc.apply({enabled:'1',expected_revision:'2'});
+assert.ok(reenabled.token);assert.equal(supersededDisable.svc.transaction().error,undefined);supersededDisable.svc.confirm({token:reenabled.token});
+assert.equal(supersededDisable.io.exists('/tmp/cm2012-proxy/disable-pending'),false,'a successful newer enable supersedes incomplete disable');
+const stopCount=supersededDisable.io.commands.filter(a=>a[0]==='/etc/init.d/cm2012-mihomo'&&a[1]==='stop').length;
+supersededDisable.svc.guard();assert.equal(supersededDisable.io.commands.filter(a=>a[0]==='/etc/init.d/cm2012-mihomo'&&a[1]==='stop').length,stopCount);
+const disableBoot=activeService(),bootFirewall=disableBoot.io.firewall;
+disableBoot.io.firewall=()=>{throw Error('injected withdrawal failure');};assert.ok(disableBoot.svc.disable({expected_revision:'1'}).error);
+disableBoot.io.firewall=bootFirewall;
+for(const name of Object.keys(disableBoot.io.files))if(name.startsWith('/tmp/'))delete disableBoot.io.files[name];
+for(const name of [...disableBoot.io.dirs])if(name.startsWith('/tmp/'))disableBoot.io.dirs.delete(name);
+const coldDisabled=factory.create(disableBoot.io,lib);assert.equal(coldDisabled.recover().error,undefined);
+assert.ok(!Object.values(disableBoot.io.fw).some(s=>s.cm2012_proxy==='1'),'boot recovery withdraws persistent intent after the RAM marker is lost');
 const asynchronous=activeService();let fetched=0,scheduled=[];
 asynchronous.io.fetch=()=>{fetched++;return subscription;};asynchronous.io.spawn=(action,token)=>{scheduled.push({action,token});return true;};
 asynchronous.io.now=()=>86410;asynchronous.svc.guard();

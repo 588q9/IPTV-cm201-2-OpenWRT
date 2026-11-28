@@ -57,10 +57,22 @@ function create(io,lib) {
  };
  release_safely=function(owner){try {return release(owner);}catch(error){return false;}};
  function cmd(a) {if(!io.run(a)) die('Local operation failed');}
+ function absent(a) {
+  // A missing TUN can make an exact delete fail even after its route vanished.
+  // Query without a device selector, then compare the device in JSON instead.
+  if(a[2]=='route') {
+   let routes=json(io.capture(['ip','-j','-4','route','show','table',a[5],'exact',a[6],'proto',a[10],'metric',a[12]]));
+   if(type(routes)!='array')die('Route inspection failed');
+   for(let route in routes)if(route.dev==a[8])return false;
+   return true;
+  }
+  let query=[];for(let value in a)push(query,value);query[3]='show';
+  return !length(trim(io.capture(query)));
+ }
  function withdraw(reload) {
   let manifest=data(root+'/routes.json',[]);
   // Exact inverse entries only: no table flush or priority-only deletions.
-  for(let i=length(manifest)-1;i>=0;i--) {let a=manifest[i];a[3]='del';io.run(a);}
+  for(let i=length(manifest)-1;i>=0;i--) {let a=manifest[i];a[3]='del';if(!io.run(a) && !absent(a))die('Exact policy withdrawal failed');}
   io.remove(root+'/routes.json');io.firewall({});if(reload!=false)cmd(['/sbin/fw3','reload']);io.remove(state+'/routing');
  }
  function install(env) {
@@ -76,7 +88,7 @@ function create(io,lib) {
   function check() {if(token && !ctx.alive(token))die('Transaction expired');if(update_token && !ctx.update_alive(update_token))die('Update cancelled');if(recovery_check)recovery_check();}
   mutation(function(){check();stage('start');io.remove(state+'/external-health');io.remove(state+'/local-ready');withdraw();cmd(['/etc/init.d/cm2012-mihomo','restart']);});
   if(!io.health(true))die('Core is not ready');
-  mutation(function(){check();stage('routes');install(io.env());io.write(state+'/failures','0');setstate('active');});
+  mutation(function(){check();stage('routes');install(io.env());io.write(state+'/failures','0');io.remove(state+'/disable-pending');setstate('active');});
  }
  function suspend() {try {withdraw();setstate(io.config().enabled=='1'?'degraded':'disabled');return {};}catch(e){return {error:'撤销代理接管失败。'};}}
  ctx.data=data;
