@@ -67,6 +67,20 @@ function service_io(source) {
  io.writer_owned=function(token){return locks.held_by('proxy',token);};
  return io;
 }
+for(let enabled in [false,true]) {
+ let io=service_io(raw),service=factory.create(io,lib);
+ if(enabled) {
+  let queued=service.apply({enabled:'1',expected_revision:'0'});
+  if(service.transaction(queued.token).error || service.confirm({token:queued.token}).error)die('Native busy guard setup failed');
+ }
+ let calls=0;io.run=function(args){calls++;return true;};
+ io.mkdir('/etc/cm2012-transaction');service.guard();
+ if(io.exists('/tmp/cm2012-proxy/routing'))die('Native busy guard left active takeover');
+ if(!enabled && calls)die('Native disabled guard reloaded firewall during network rebuild');
+ let initial=calls;service.guard();service.guard();
+ if(calls!=initial)die('Native withdrawn guard repeated firewall reload');
+}
+print('CM2012_PROXY_BUSY_GUARD_NATIVE_OK\n');
 for(let failure in ['withdraw','stop','route','rule']) {
  let io=service_io(raw),service=factory.create(io,lib),queued=service.apply({enabled:'1',expected_revision:'0'});
  if(service.transaction(queued.token).error || service.confirm({token:queued.token}).error)die('Native disable setup failed');

@@ -208,6 +208,16 @@ assert.equal(pendingDisable.settings.enabled,'0');assert.equal(pendingDisable.ex
 console.log('PROXY_DEADLINE_RECOVERY_OK');
 // Scheduling must perform no remote I/O, and a slow provider cannot own the network lock.
 function activeService(){const io=os(),svc=factory.create(io,lib),a=svc.apply({enabled:'1',expected_revision:'0'});svc.transaction();svc.confirm({token:a.token});return {io,svc};}
+const disabledNetwork=os(),disabledNetworkService=factory.create(disabledNetwork,lib);
+disabledNetwork.dirs.add('/etc/cm2012-transaction');
+disabledNetworkService.guard();disabledNetworkService.guard();
+assert.equal(disabledNetwork.commands.length,0,'a disabled proxy with no takeover must not reload the firewall during a network transaction');
+const suspendedNetwork=activeService();suspendedNetwork.io.dirs.add('/etc/cm2012-transaction');
+suspendedNetwork.svc.guard();
+assert.equal(suspendedNetwork.io.exists('/tmp/cm2012-proxy/routing'),false);
+const suspendedCommands=suspendedNetwork.io.commands.length;
+suspendedNetwork.svc.guard();suspendedNetwork.svc.guard();
+assert.equal(suspendedNetwork.io.commands.length,suspendedCommands,'already withdrawn traffic must not trigger a five-second firewall reload loop');
 // Emergency disable remains available while networking is pending, but a failed
 // withdrawal or core stop must remain visible and be retried after readiness.
 for(const failure of ['withdraw','stop','route','rule']) {
