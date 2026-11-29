@@ -37,6 +37,9 @@ function create(ctx) {
   if(ctx.busy()) {
    ctx.cancel_update(false);
    if(io.config().enabled!='1' && io.exists(state+'/disable-pending'))return {deferred:true};
+   // Lifecycle suspension already removed takeover. Do not race bridge rebuilds
+   // with another firewall reload on every guard tick.
+   if(!io.exists(root+'/routes.json') && !io.exists(state+'/routing'))return {deferred:true};
    return ctx.suspend();
   }
   if(io.config().enabled!='1') {
