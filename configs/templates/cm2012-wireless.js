@@ -49,7 +49,7 @@ return view.extend({
     token = null; sessionStorage.removeItem('cm2012-token');
    }
    var v6 = s.ipv6 || {};
-   var ipv6Text = ({off:'关闭',waiting_uplink:'等待上联',uplink:'盒子自身已就绪',blocked:'已阻止'})[v6.state] || '—';
+   var ipv6Text = ({off:'关闭',waiting_uplink:'等待上联',uplink:'盒子自身已就绪',waiting_prefix:'等待 LAN 前缀池',direct:'原生 IPv6 已就绪',blocked:'已阻止'})[v6.state] || '—';
    if (v6.uplink) ipv6Text += '（' + v6.uplink + '）';
    if (v6.pd_length != null) ipv6Text += '，委派前缀 /' + v6.pd_length;
    if (v6.reason) ipv6Text += '，' + v6.reason;
@@ -71,7 +71,7 @@ return view.extend({
    row('热点开关', select('enabled', c.enabled, [['1','启用'],['0','停用']])),
    row('热点信道（有线模式）', select('channel', c.channel, ['1','2','3','4','5','6','7','8','9','10','11','12','13','36','40','44','48','149','153','157','161','165'].map(function(n) { return [n,n]; }))),
    row('上联方式', select('uplink', c.uplink, [['ethernet','有线（可信网络）'],['wifi','无线（限制入站）']])),
-   row('IPv6', select('ipv6_mode', data.ipv6 && data.ipv6.mode === 'uplink' ? 'uplink' : 'off', [['off','关闭'],['uplink','仅盒子自身']])),
+   row('IPv6', select('ipv6_mode', data.ipv6 && ['uplink','direct'].indexOf(data.ipv6.mode) >= 0 ? data.ipv6.mode : 'off', [['off','关闭'],['uplink','仅盒子自身'],['direct','原生 IPv6（LAN/下游）']])),
    row('网口角色', select('eth_role', c.eth_role || 'wan', [['wan','WAN（有线上联）'],['lan','LAN（连接下游设备）']])),
    row('上游 SSID', input('upstream_ssid', c.upstream_ssid)), row('上游密码', input('upstream_key', '', 'password')),
    E('button', { 'class': 'btn', click: function() {

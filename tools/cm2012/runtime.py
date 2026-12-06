@@ -258,6 +258,8 @@ def runtime_files(root):
         ('cm2012-state-lib.uc', 'usr/libexec/cm2012-state-lib.uc'),
         ('cm2012-process-lib.uc', 'usr/libexec/cm2012-process-lib.uc'),
         ('cm2012-runtime.uc', 'usr/libexec/cm2012-runtime.uc'),
+        ('cm2012-ipv6-service.uc', 'usr/libexec/cm2012-ipv6-service.uc'),
+        ('cm2012-ipv6.uc', 'usr/libexec/cm2012-ipv6.uc'),
         ('cm2012-network-restore.uc', 'usr/libexec/cm2012-network-restore.uc'),
         ('cm2012-supplicant.uc', 'usr/libexec/cm2012-supplicant.uc'),
         ('cm2012-rpc.uc', 'usr/share/rpcd/ucode/cm2012'),

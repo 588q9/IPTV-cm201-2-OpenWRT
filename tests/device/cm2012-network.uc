@@ -75,3 +75,33 @@ let state = lib.ipv6_status(selection,parent,wan6,function(device,address,gatewa
 });
 if (state.state != 'uplink' || state.pd_length != 60) die('IPv6 readiness did not recognize preferred global address and route');
 printf('NATIVE_NETWORK_CONTRACT_OK (%d invalid cases)\n',length(bad));
+
+args.eth_role='lan';args.ipv6_mode='direct';
+result=lib.configure(c,lib.validate(args));if(result.error) die(result.error);
+if(c.get('network','wwan6','delegate')!='1' || c.get('network','lan','ip6assign')!='62' ||
+   c.get('dhcp','lan','dhcpv6_pd_min_len')!='64' || c.get('dhcp','lan','ra')!='disabled')
+ die('Native direct configuration failed');
+let ra_plan=lib.ipv6_ra_plan(c,'server','fe80::1234');
+lib.ipv6_ra_apply(c,ra_plan);
+if(c.get('dhcp','lan','ra')!='server' || c.get('dhcp','lan','dhcpv6')!='server')
+ die('Native RA plan failed');
+let direct=lib.ipv6_selection('direct','wifi','lan');direct.owned=true;direct.direct_ready=true;
+let upper={up:true,l3_device:'wlan0',proto:'dhcpv6',
+ 'ipv6-address':[{address:'2001:db8:100::2',preferred:300,valid:600}],
+ 'ipv6-prefix':[{address:'2001:db8:100:8::',mask:62,class:'wwan6',preferred:300,valid:600,
+  assigned:{lan:{address:'2001:db8:100:8::',mask:62}}}],
+ route:[{target:'::',mask:0,nexthop:'fe80::1'}]};
+let local={up:true,l3_device:'br-lan','ipv6-prefix-assignment':[
+ {address:'2001:db8:100:8::',mask:62,preferred:300,valid:600,'local-address':{address:'2001:db8:100:8::1',mask:62}}]};
+if(lib.ipv6_status(direct,{up:true,l3_device:'wlan0'},upper,function(){return true;},local).state!='direct')
+ die('Native /62 readiness failed');
+if(!lib.ipv6_inside('2001:db8:100:8::',62,'2001:0DB8:0100:000a::1') ||
+   lib.ipv6_inside('2001:db8:100:8::',62,'2001:db8:100:c::1')) die('Native IPv6 prefix matching failed');
+local['ipv6-prefix-assignment'][0].mask=64;
+if(lib.ipv6_status(direct,{up:true,l3_device:'wlan0'},upper,function(){return true;},local).state!='waiting_prefix')
+ die('Native readiness accepted a /64-only pool');
+args.ipv6_mode='uplink';result=lib.configure(c,lib.validate(args));if(result.error)die(result.error);
+if(c.get('network','lan','ip6assign')!=null || c.get('dhcp','lan','ra')!='disabled')die('Native direct rollback failed');
+args.ipv6_mode='direct';result=lib.configure(c,lib.validate(args));if(result.error)die(result.error);
+for(let name in ['cm2012','network','dhcp','firewall'])if(!c.commit(name))die('Direct isolated commit failed');
+printf('NATIVE_DIRECT_NETWORK_CONTRACT_OK\n');

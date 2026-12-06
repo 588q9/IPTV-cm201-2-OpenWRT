@@ -24,7 +24,7 @@ function clear(c) {
  unlink(directory + '/restart-required');
  let result = lib.clear(c);
  if (result.error) die(result.error);
- if (result.changed && (!c.commit('firewall') || system('/sbin/fw3 reload >/dev/null 2>&1') != 0))
+ if (result.changed && (!c.commit('firewall') || system('CM2012_PROXY_FIREWALL=1 /etc/init.d/firewall reload >/dev/null 2>&1') != 0))
   die('无法撤销 Tailscale 防火墙，请保持服务停用并本地修复。');
 }
 let action = ARGV[0] || 'status', c = cursor();
@@ -58,7 +58,7 @@ if (!chmod(directory,0700)) { clear(c); die('无法保护运行目录。'); }
 let daemon = sprintf('%J\n',plan.daemon), changed = readfile(directory + '/daemon.json') != daemon;
 if (changed) { write(directory + '/daemon.json',daemon); write(directory + '/restart-required','1\n'); }
 let result = lib.configure(c,plan);
-if (result.error || (result.changed && (!c.commit('firewall') || system('/sbin/fw3 reload >/dev/null 2>&1') != 0))) {
+if (result.error || (result.changed && (!c.commit('firewall') || system('CM2012_PROXY_FIREWALL=1 /etc/init.d/firewall reload >/dev/null 2>&1') != 0))) {
  c = cursor(); clear(c); die(result.error || '防火墙应用失败，已停止子网服务。');
 }
 write(directory + '/ready',plan.lan_cidr + '\n' + plan.lan_device + '\n');

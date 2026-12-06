@@ -4,15 +4,41 @@ STOP=89
 remote_reconcile() {
  [ "${CM2012_PROXY_FIREWALL:-0}" = 1 ] || [ ! -x /usr/libexec/cm2012-remote ] || /usr/libexec/cm2012-remote reconcile
 }
-start() { /sbin/fw3 start && remote_reconcile; }
-stop() { /sbin/fw3 stop; }
-reload() { /sbin/fw3 reload && remote_reconcile; }
+ipv6_pause() {
+ if [ "$(uci -q get cm2012.settings.ipv6_mode)" = direct ] || [ -f /tmp/cm2012-wifi/ipv6.direct ]; then
+  ucode /usr/libexec/cm2012-ipv6.uc pause
+ fi
+}
+firewall_run() {
+ local action="$1" barrier=/tmp/cm2012-wifi/ipv6.firewall.$$ record result=1 attempt=0
+ mkdir -p /tmp/cm2012-wifi || return 1
+ record=$(cat /proc/$$/stat) || return 1
+ record=${record##*) }; set -- $record; shift 19
+ # Publish before waiting for the short UCI lock, and retain through fw3 readback.
+ printf '%s' "$1" > "$barrier" || return 1
+ trap 'rm -f "$barrier"' EXIT
+ trap 'exit 1' HUP INT TERM
+ while [ "$attempt" -lt 5 ]; do
+  if ipv6_pause; then result=0;break;fi
+  attempt=$((attempt+1));sleep 1
+ done
+ if [ "$result" = 0 ]; then /sbin/fw3 "$action" || result=$?;fi
+ rm -f "$barrier" || result=1
+ trap - EXIT HUP INT TERM
+ [ "$result" = 0 ] || return "$result"
+ [ "$action" = stop ] || remote_reconcile
+}
+start() { firewall_run start; }
+stop() { firewall_run stop; }
+reload() { firewall_run reload; }
 restart() {
  # Full fw3 restart flushes the early IPv6 FORWARD gate. Reload preserves it.
- if [ "$(uci -q get cm2012.settings.ipv6_mode)" = uplink ] || [ -f /tmp/cm2012-wifi/ipv6.forward ]; then
+ local ipv6_mode
+ ipv6_mode=$(uci -q get cm2012.settings.ipv6_mode || echo off)
+ if [ "$ipv6_mode" = uplink ] || [ "$ipv6_mode" = direct ] || [ -f /tmp/cm2012-wifi/ipv6.forward ]; then
   reload
  else
-  /sbin/fw3 restart && remote_reconcile
+  firewall_run restart
  fi
 }
 boot() { start; }

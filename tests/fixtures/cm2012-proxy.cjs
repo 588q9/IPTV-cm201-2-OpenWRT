@@ -373,8 +373,9 @@ assert.ok(noGuardService.apply({enabled:'1',expected_revision:'0'}).error);asser
 console.log('PROXY_ASYNC_UPDATE_OK');
 
 // Exercise the real native cancellation adapter at filesystem/system boundaries.
-function nativeAdapter(){
+function nativeAdapter(inherited={}){
  const files={},dirs=new Set(),commands=[],controls={killExits:true};
+ if(inherited.owner){dirs.add('/tmp/cm2012-wifi/apply.lock');files['/tmp/cm2012-wifi/apply.lock/owner']=JSON.stringify({owner:inherited.owner,token:workerToken});}
  const runtime={
   readfile:p=>files[p]??null,
   open:p=>({write:v=>{files[p]=v;return v.length;},close:()=>true,lock:()=>true}),
@@ -386,7 +387,9 @@ function nativeAdapter(){
   lstat:p=>files[p]!=null?{type:'file',size:files[p].length}:dirs.has(p)?{type:'directory'}:null,
   unlink:p=>{delete files[p];return true;},rmdir:p=>dirs.delete(p),
   rename:(a,b)=>{if(files[a]==null)return false;files[b]=files[a];delete files[a];return true;},
-  cursor:()=>{},connect:()=>{},readlink:()=>null,
+  cursor:()=>({load:()=>true,get:(p,s,o)=>o==='enabled'?'0':o==='revision'?'0':null,
+   foreach:()=>{},set:()=>true,delete:()=>true,commit:()=>true}),connect:()=>{},readlink:()=>null,
+  getenv:name=>name==='CM2012_NETWORK_UPDATE_LOCK'?'1':name==='CM2012_NETWORK_UPDATE_TOKEN'?inherited.token:null,
   sha256:s=>require('node:crypto').createHash('sha256').update(s).digest('hex'),
   system:s=>{commands.push(s);if(controls.killExits && s.includes("'kill' '-KILL'"))
    for(const key of Object.keys(files))if(key.startsWith('/proc/123/'))delete files[key];return 0;}
@@ -400,6 +403,14 @@ function nativeAdapter(){
 }
 function procStat(pid,name,group=pid,session=group,parent=1){
  return pid+' ('+name+') S '+parent+' '+group+' '+session+' '+Array(15).fill('0').join(' ')+' 100';
+}
+for(const inherited of [{owner:'update',token:workerToken},{owner:'proxy',token:workerToken},{owner:'update',token:'b'.repeat(36)}]) {
+ const adapter=nativeAdapter(inherited),svc=factory.create(adapter.native,lib);
+ assert.equal(svc.reconcile().error,undefined);
+ const firewall=adapter.commands.find(c=>c.includes("'/etc/init.d/firewall' 'reload'"));
+ assert.ok(firewall,'the real disabled proxy composition withdraws through the managed firewall');
+ assert.equal(firewall.includes('CM2012_IPV6_WRITER_TOKEN='),inherited.owner==='update'&&inherited.token===workerToken);
+ assert.equal(JSON.parse(adapter.files['/tmp/cm2012-wifi/apply.lock/owner']).owner,inherited.owner);
 }
 const cancellation=nativeAdapter(),pidfile='/tmp/cm2012-proxy/update-'+workerToken+'.pid';
 cancellation.files[pidfile]='123';cancellation.files['/proc/123/cmdline']=workerArgs;cancellation.files['/proc/123/stat']=procStat(123,'cm2012-proxy');
@@ -728,3 +739,10 @@ const privateProbe=dnsMonitor([]);privateProbe.io.external_health=()=>{throw new
 privateProbe.svc.guard();const publicDnsStatus=JSON.stringify(privateProbe.svc.status());
 assert.ok(!publicDnsStatus.includes('private.invalid')&&!publicDnsStatus.includes(env.secret)&&!publicDnsStatus.includes(privateProbe.io.settings.subscription_url));
 console.log('PROXY_DNS_RECOVERY_OK');
+
+const nativeDirect=os();nativeDirect.ipv6_mode=()=> 'direct';
+const nativeFiles=JSON.stringify(nativeDirect.files),nativeSvc=factory.create(nativeDirect,lib);
+assert.ok(nativeSvc.apply({enabled:'1',expected_revision:'0'}).error,'IPv4-only proxy must refuse direct IPv6');
+assert.equal(JSON.stringify(nativeDirect.files),nativeFiles,'refusal must precede subscription/configuration writes');
+assert.ok(!nativeDirect.exists('/etc/cm2012-proxy-transaction'));
+console.log('DIRECT_IPV6_PROXY_EXCLUSION_OK');

@@ -4,13 +4,18 @@ import { sha256 } from 'digest';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 const root='/etc/cm2012-proxy', state='/tmp/cm2012-proxy';
+let writer_token=null;
 const lib=loadfile('/usr/libexec/cm2012-proxy-lib.uc')();
 const factory=loadfile('/usr/libexec/cm2012-proxy-service.uc')();
 const state_module=loadfile('/usr/libexec/cm2012-state-lib.uc')();
 const process_module=loadfile('/usr/libexec/cm2012-process-lib.uc')();
 function quote(v) {return "'"+replace(''+v,/'/g,"'\\''")+"'";}
 function command(a) {let s=[];for(let v in a)push(s,quote(v));return join(' ',s);}
-function run(a) {return system('CM2012_PROXY_FIREWALL=1 '+command(a)+' </dev/null >/dev/null 2>&1')==0;}
+function run(a) {
+ if (a[0]=='/sbin/fw3' && a[1]!='print') a=['/etc/init.d/firewall',a[1]];
+ let owner=writer_token ? 'CM2012_IPV6_WRITER_TOKEN='+quote(writer_token)+' ' : '';
+ return system(owner+'CM2012_PROXY_FIREWALL=1 '+command(a)+' </dev/null >/dev/null 2>&1')==0;
+}
 function capture(a) {
  let p=popen(command(a)+' 2>/dev/null');if(!p)die('Command unavailable');
  let v=p.read('all'), code=p.close();if(code!=0)die('Command failed');return v;
@@ -20,11 +25,16 @@ function write(path,value) {
 }
 const writer_locks=state_module.create({read:readfile,write,list:lsdir,unlink,rmdir,
  mkdir:function(p){return mkdir(p,0700);}});
+// Only the authenticated updater owner can lend its lock to nested withdrawal.
+let inherited_update=getenv('CM2012_NETWORK_UPDATE_TOKEN');
+if (getenv('CM2012_NETWORK_UPDATE_LOCK')=='1' && writer_locks.inherited(inherited_update))
+ writer_token=inherited_update;
 function remove_tree(path) {
  // All callers pass these fixed module-owned directories, never request paths.
  if(!match(path,/^(\/etc\/cm2012-proxy-transaction(\/decision.lock)?|\/etc\/cm2012-proxy\/update-undo|\/tmp\/cm2012-proxy\/update|\/tmp\/cm2012-wifi\/apply.lock)$/))die('Removal outside module directory');
  for(let name in lsdir(path)||[]) {let p=path+'/'+name,s=stat(p);if(s?.type=='directory') {for(let child in lsdir(p)||[])unlink(p+'/'+child);rmdir(p);}else unlink(p);}
  rmdir(path);
+ if(path=='/tmp/cm2012-wifi/apply.lock')writer_token=null;
 }
 function config() {
  let c=cursor();if(!c.load('cm2012_proxy'))die('Configuration unavailable');
@@ -171,10 +181,11 @@ function decision_lock() {
 function decision_unlock() {if(decision_handle){decision_handle.lock('u');decision_handle.close();decision_handle=null;}}
 let io={read:readfile,write,exists:function(p){return !!stat(p);},mkdir:function(p){return mkdir(p,0700);},remove:unlink,remove_tree,
  copy:function(a,b){let v=readfile(a);if(v==null)return false;write(b,v);return true;},sync:function(){if(!run(['sync']))die('Sync failed');},
+ ipv6_mode:function(){let c=cursor();if(!c.load('cm2012'))die('IPv6 mode unavailable');return c.get('cm2012','settings','ipv6_mode') || 'off';},
  decision_lock,decision_unlock,config,save,restore_config:function(){return true;},uuid:function(){return trim(readfile('/proc/sys/kernel/random/uuid')||'');},
  now:function(){return int(split(readfile('/proc/uptime')||'0',' ')[0]);},run,capture,env,secret,fetch,firewall,health,external_health,flush_dns,
- writer_acquire:function(token){return writer_locks.acquire('proxy',token || trim(readfile('/proc/sys/kernel/random/uuid') || ''));},
- writer_release:function(handle){return writer_locks.release(handle);},
+ writer_acquire:function(token){let h=writer_locks.acquire('proxy',token || trim(readfile('/proc/sys/kernel/random/uuid') || ''));if(h)writer_token=h.token;return h;},
+ writer_release:function(handle){let ok=writer_locks.release(handle);if(ok && writer_token==handle.token)writer_token=null;return ok;},
  writer_owned:function(token){return writer_locks.held_by('proxy',token);},
  test:function(file){return system('SAFE_PATHS=/www/metacubexd:/usr/share/cm2012/geodata timeout 20 /usr/bin/mihomo -t -d '+root+' -f '+quote(file)+' </dev/null >/dev/null 2>&1')==0;},
  ensure_guard:function(){

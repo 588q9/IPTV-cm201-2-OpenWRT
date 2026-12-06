@@ -27,7 +27,8 @@ function create(io) {
   return handle;
  }
  function inherited(token) {return held_by('update',token);}
- return {acquire,release,held_by,inherited};
+ function delegated(token) {let current=record();return !!current && valid(current.owner,token) && current.token==token;}
+ return {acquire,release,held_by,inherited,delegated};
 }
 function atomic_write(io,path,value) {
  let temp=path+'.new', file=io.open(temp,'w',0600),closed=false;

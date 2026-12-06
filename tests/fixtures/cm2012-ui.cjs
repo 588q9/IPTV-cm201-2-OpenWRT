@@ -38,6 +38,17 @@ assert.equal(payload[7],'lan');
 assert.equal(JSON.parse(payload[9]).length,1);
 assert.equal(payload[11],'uplink');
 console.log('CROSS_ORIGIN_CONFIRMATION_OK');
+
+const directStart=controls.length;
+page.render({config:{ssid:'public',enabled:'1',channel:'1',uplink:'wifi',upstream_ssid:'upstream'},
+ ap:{status:'ENABLED'},ethernet:{up:false},sta:{wpa_state:'COMPLETED'},clients:{clients:{}},
+ ipv6:{mode:'direct',state:'direct',pd_length:62,uplink:'wwan6'}});
+const directControl=controls.slice(directStart).find(c=>Array.isArray(c.children)&&c.children.some(o=>o.value==='uplink'));
+assert.equal(directControl.element.value,'direct');
+assert.ok(directControl.children.some(o=>o.value==='direct'));
+assert.match(outputs.at(-1).textContent,/原生.*已就绪/);
+console.log('DIRECT_MODE_VISIBLE_AND_PRESERVED');
+
 (async()=>{
  statusReply={error:'fixture configuration read failed'};
  await assert.rejects(page.load(),/fixture configuration read failed/);

@@ -10,6 +10,23 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NetworkTests(unittest.TestCase):
+    def test_network_reload_waits_for_ipv6_writer_and_keeps_changes_gated(self):
+        shell=shutil.which('sh')
+        if not shell:self.skipTest('POSIX sh unavailable')
+        functions=(ROOT/'configs/templates/cm2012-network').read_text(encoding='utf-8').split('\ncase ',1)[0]
+        for command,stub in [('cm2012-ap','ap_control'),('firewall','firewall_control'),('dnsmasq','dns_control')]:
+            functions=functions.replace('/etc/init.d/'+command,stub)
+        functions=functions.replace('[ ! -x /usr/libexec/cm2012-remote ] || network_step remote-suspend /usr/libexec/cm2012-remote suspend',
+                                    'network_step remote-suspend remote_control suspend')
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'functions.sh';path.write_text(functions,encoding='utf-8',newline='\n')
+            for failures in (2,100,0):
+                with self.subTest(failures=failures):
+                    result=subprocess.run([shell,str(ROOT/'tests/fixtures/cm2012-network-pause.sh'),
+                                           path.as_posix(),str(failures),'remote-offline' if failures==0 else 'normal'],capture_output=True,timeout=10)
+                    self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                    self.assertIn(b'NETWORK_PAUSE_CONTENTION_OK',result.stdout)
+
     def test_ap_stop_waits_and_reaps_only_its_owned_children(self):
         shell = shutil.which('sh')
         if not shell:
@@ -347,6 +364,31 @@ config_get() {
             self.assertNotIn('ifdown lan',observed)
             self.assertIn('network.interface.wwan add_device',observed)
 
+    def test_native_ipv6_direct_lifecycle(self):
+        shell = shutil.which('sh')
+        if not shell:
+            self.skipTest('POSIX sh unavailable')
+        text = (ROOT/'configs/templates/cm2012-wifi').read_text(encoding='utf-8')
+        functions = text.split('# IPv6 uplink lifecycle\n', 1)[1].split('\nhost_pid=', 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            script = root/'functions.sh'
+            script.write_text(functions, encoding='utf-8', newline='\n')
+            result = subprocess.run([shell, str(ROOT/'tests/fixtures/cm2012-ipv6-lifecycle.sh'),
+                                     script.as_posix(), (root/'state').as_posix()],
+                                    capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(b'DIRECT_LIFECYCLE_OK', result.stdout)
+
+    def test_native_ipv6_coordinator_contract(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('Node.js unavailable')
+        result = subprocess.run([node, str(ROOT/'tests/fixtures/cm2012-ipv6.cjs')],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('IPV6_COORDINATOR_CASES', result.stdout)
+
     def test_network_validation_and_configuration(self):
         node = shutil.which('node')
         if not node:
@@ -355,6 +397,27 @@ config_get() {
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('NETWORK_VALIDATION_AND_RENDERING_OK', result.stdout)
+
+    def test_native_ipv6_adapter_recovery_and_readiness(self):
+        result = subprocess.run([shutil.which('node'), str(ROOT/'tests/fixtures/cm2012-ipv6-native.cjs')],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('NATIVE_FORWARDING_READINESS_OK', result.stdout)
+
+    def test_firewall_holds_the_ipv6_barrier_through_fw3(self):
+        shell = shutil.which('sh')
+        if not shell:
+            self.skipTest('POSIX sh unavailable; run natively on box')
+        text = (ROOT/'configs/templates/firewall').read_text(encoding='utf-8')
+        text = text.replace('/tmp/cm2012-wifi', '$state').replace('/sbin/fw3', 'fw3')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            functions = root/'firewall.sh'
+            functions.write_text(text, encoding='utf-8', newline='\n')
+            result = subprocess.run([shell, str(ROOT/'tests/fixtures/cm2012-firewall.sh'),
+                                     functions.as_posix(), (root/'state').as_posix()], capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(b'FIREWALL_BARRIER_OK', result.stdout)
 
     def test_journal_recovers_all_configs_but_preserves_confirmed_changes(self):
         shell = shutil.which('sh')
