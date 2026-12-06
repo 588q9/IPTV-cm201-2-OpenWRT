@@ -1,11 +1,65 @@
 #!/bin/sh
-# LAN/firewall 生命周期的固定协调入口。不触发 STA/AP 整体重启。
+# All callbacks queue recovery; only a ready current generation runs it.
 set -u
-case "${1:-}" in suspend|reconcile) ;; *) exit 2 ;; esac
-[ "${CM2012_PROXY_FIREWALL:-0}" != 1 ] || exit 0
-result=0
-for module in tailscale proxy; do
- helper=/usr/libexec/cm2012-$module
- [ ! -x "$helper" ] || "$helper" "$1" >/dev/null 2>&1 || result=1
-done
-exit "$result"
+umask 077
+state=/tmp/cm2012-wifi
+generation() {
+ local digest
+ digest=$(sha256sum /etc/config/cm2012) || return 1
+ printf '%s' "${digest%% *}"
+}
+network_ready() {
+ [ "$(cat "$state/ready" 2>/dev/null)" = "$(generation)" ] &&
+ /usr/libexec/cm2012-network ready
+}
+request() {
+ local value
+ value=$(generation) || return 1
+ mkdir -p "$state" || return 1
+ printf '%s' "$value" >"$state/.remote.pending.$$" &&
+ mv "$state/.remote.pending.$$" "$state/remote.pending"
+}
+eligible() {
+ [ ! -d /etc/cm2012-transaction ] && [ ! -d /etc/cm2012-proxy-transaction ] &&
+ [ ! -d "$state/pending" ] && [ ! -d "$state/apply.lock" ] && network_ready
+}
+modules() {
+ local module helper result=0
+ for module in tailscale proxy; do
+  helper=/usr/libexec/cm2012-$module
+  [ ! -x "$helper" ] || "$helper" "$1" >/dev/null 2>&1 || result=1
+ done
+ return "$result"
+}
+drain_locked() {
+ # Claim by rename: callbacks arriving during reconciliation retain their request.
+ if [ -f "$state/remote.pending" ]; then
+  mv "$state/remote.pending" "$state/remote.active" || return 1
+ fi
+ [ -f "$state/remote.active" ] || return 0
+ local expected
+ expected=$(cat "$state/remote.active") || return 1
+ if [ "$expected" != "$(generation)" ]; then
+  request && rm -f "$state/remote.active"
+  return
+ fi
+ eligible || return 0
+ modules reconcile || return 1
+ if [ "$expected" = "$(generation)" ] && eligible; then
+  rm -f "$state/remote.active"
+ fi
+}
+drain() { ucode /usr/libexec/cm2012-runtime.uc remote-drain; }
+case "${1:-}" in
+suspend) modules suspend ;;
+drain-locked) drain_locked ;;
+reconcile)
+ [ "${CM2012_PROXY_FIREWALL:-0}" != 1 ] || exit 0
+ request && drain
+ ;;
+watch)
+ request || exit 1
+ while :; do drain || logger -t cm2012-remote 'Recovery deferred; retrying'; sleep 5; done
+ ;;
+*) exit 2 ;;
+esac

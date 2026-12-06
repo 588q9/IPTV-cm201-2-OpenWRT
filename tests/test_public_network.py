@@ -10,6 +10,147 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NetworkTests(unittest.TestCase):
+    def test_ap_stop_waits_and_reaps_only_its_owned_children(self):
+        shell = shutil.which('sh')
+        if not shell:
+            self.skipTest('POSIX sh unavailable')
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder); proc=root/'proc'; proc.mkdir()
+            commands={10:b'/bin/sh\0/usr/libexec/cm2012-wifi\0run\0',
+                      11:b'/usr/sbin/hostapd\0/tmp/cm2012-wifi/hostapd.conf\0',
+                      12:b'/usr/sbin/wpa_supplicant\0-Dnl80211\0-iwlan0\0-c/tmp/cm2012-wifi/supplicant.conf\0',
+                      99:b'/usr/sbin/hostapd\0/etc/unrelated.conf\0'}
+            for pid,cmd in commands.items():
+                path=proc/str(pid);path.mkdir();(path/'cmdline').write_bytes(cmd)
+                (path/'stat').write_text(str(pid)+' (owned) S '+'0 '*18+'123\n',newline='\n')
+            for module in ['cfg80211','hi_sdio_detect','wlan_mt7668_sdio']:
+                (root/'modules'/module).mkdir(parents=True)
+            (root/'ap0').mkdir();(root/'ipv6.uc').touch()
+            text=(ROOT/'configs/templates/cm2012-ap').read_text(encoding='utf-8')
+            text=text.replace('/proc/', '$proc_root/').replace('/sys/module/', (root/'modules').as_posix()+'/')
+            text=text.replace('/sys/class/net/ap0', (root/'ap0').as_posix())
+            text=text.replace('/usr/libexec/cm2012-ipv6.uc', (root/'ipv6.uc').as_posix())
+            functions=root/'functions.sh';functions.write_text(text,encoding='utf-8',newline='\n')
+            result=subprocess.run([shell,str(ROOT/'tests/fixtures/cm2012-ap-stop.sh'),functions.as_posix(),
+                                   proc.as_posix(),(root/'trace').as_posix()],capture_output=True,timeout=25,
+                                  env={**os.environ,'CM_PROCESS_FIXTURE':(ROOT/'tests/fixtures/cm2012-runtime.cjs').as_posix()})
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn(b'CM_AP_OWNED_STOP_OK',result.stdout)
+
+    def test_wifi_cleanup_stops_children_before_remote_teardown(self):
+        shell=shutil.which('sh')
+        if not shell:self.skipTest('POSIX sh unavailable')
+        source=(ROOT/'configs/templates/cm2012-wifi').read_text(encoding='utf-8')
+        cleanup='cleanup() {'+source.split('cleanup() {',1)[1].split('\nstart_ap()',1)[0]
+        cleanup=cleanup.replace('[ ! -x /usr/libexec/cm2012-remote ] || /usr/libexec/cm2012-remote suspend || true',
+                                'remote_suspend || true')
+        with tempfile.TemporaryDirectory() as folder:
+            script=Path(folder)/'cleanup.sh'
+            script.write_text(cleanup+'''
+state=$1
+host_pid=11;sta_pid=12;ipv6_active=wwan6
+ipv6_stop() { echo gate; }
+remote_suspend() { echo remote; }
+kill() { echo "kill ${2:-$1}"; }
+ubus() { :; }
+wait() { :; }
+cleanup
+''',encoding='utf-8',newline='\n')
+            result=subprocess.run([shell,script.as_posix(),folder],capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stderr)
+            lines=result.stdout.splitlines()
+            self.assertLess(lines.index('gate'),lines.index('kill 11'))
+            self.assertLess(lines.index('kill 11'),lines.index('remote'))
+            self.assertLess(lines.index('kill 12'),lines.index('remote'))
+
+    def test_ipv6_activates_only_for_the_ready_owned_parent_with_a_firewall_gate(self):
+        shell = shutil.which('sh')
+        if not shell:
+            self.skipTest('POSIX sh unavailable')
+        source = (ROOT/'configs/templates/cm2012-wifi').read_text(encoding='utf-8')
+        functions = source.partition('\n# IPv6 uplink lifecycle\n')[2].partition('\nhost_pid=')[0]
+        script = '''
+set -e
+state=$1
+uplink=wifi
+eth_role=lan
+ipv6_mode=uplink
+ipv6_active=''
+gate=1
+owner=1
+result=true
+uci() {
+ case "$3" in
+  network.wwan6.cm2012_ipv6) [ "$owner" = 1 ] && echo 1;;
+  network.wwan6.proto) echo dhcpv6;;
+  network.wwan6.device) echo @wwan;;
+  network.wwan6.auto|network.wwan6.delegate) echo 0;;
+  *) return 1;;
+ esac
+}
+ubus() {
+ case "$*" in
+  *'network.interface.wwan status') printf '{"up":%s,"l3_device":"wlan0"}' "$result";;
+  *'network.interface.wwan6 status') [ -f "$state/child" ] && printf '{"autostart":true}' || printf '{"autostart":false}';;
+  *'network.interface.wwan6 up'|*'network.interface.wwan6 down')
+   printf '%s\\n' "$4 $5" >>"$state/calls"
+   if [ "$5" = up ]; then touch "$state/child"; else rm -f "$state/child"; fi;;
+  *) return 1;;
+ esac
+}
+jsonfilter() { case "$4" in
+ '@.up') printf '%s' "$result";;
+ '@.autostart') case "$2" in *'true'*) echo true;; *) echo false;; esac;;
+ *) printf 'wlan0';;
+esac; }
+ip6tables() {
+ case "$*" in
+  *'-C INPUT'*'!fw3:'*) [ "$gate" = 1 ];;
+  *'-C FORWARD -i br-lan -o wlan0'*) [ -f "$state/guard" ];;
+  *'-I FORWARD -i br-lan -o wlan0'*) touch "$state/guard"; echo 'block br-lan wlan0' >>"$state/calls";;
+  *'-D FORWARD -i br-lan -o wlan0'*) rm "$state/guard";;
+  *'-C INPUT -i wlan0 -p tcp'*) [ -f "$state/input-tcp" ];;
+  *'-I INPUT -i wlan0 -p tcp'*) touch "$state/input-tcp"; echo 'block wan tcp' >>"$state/calls";;
+  *'-D INPUT -i wlan0 -p tcp'*) rm "$state/input-tcp";;
+  *'-C INPUT -i wlan0 -p udp'*) [ -f "$state/input-udp" ];;
+  *'-I INPUT -i wlan0 -p udp ! --dport 546'*) touch "$state/input-udp"; echo 'block wan udp' >>"$state/calls";;
+  *'-D INPUT -i wlan0 -p udp'*) rm "$state/input-udp";;
+  *) return 1;;
+ esac
+}
+ip() {
+ if [ -e "$state/live-address" ]; then echo '2: wlan0    inet6 2001:db8::2/64 scope global'; fi
+}
+'''+functions+'''
+gate=0
+ipv6_sync
+[ ! -f "$state/calls" ]
+gate=1
+ipv6_sync
+ipv6_sync
+rm "$state/child"
+ipv6_sync
+result=false
+touch "$state/live-address"
+ipv6_sync
+[ -f "$state/input-tcp" ] && [ -f "$state/input-udp" ] && [ -f "$state/guard" ] || exit 9
+rm "$state/live-address"
+ipv6_sync
+[ ! -f "$state/input-tcp" ] && [ ! -f "$state/input-udp" ] && [ ! -f "$state/guard" ] || exit 9
+result=true
+owner=0
+ipv6_sync
+cat "$state/calls"
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root/'test.sh'
+            path.write_text(script, encoding='utf-8', newline='\n')
+            result = subprocess.run([shell, str(path), folder], capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [b'block br-lan wlan0', b'block wan tcp', b'block wan udp',
+                b'network.interface.wwan6 up', b'network.interface.wwan6 up', b'network.interface.wwan6 down'])
+
     def test_rollback_cancels_delayed_service_descendants(self):
         if os.name == 'nt':
             self.skipTest('Linux process sessions unavailable; run fixture natively on box')

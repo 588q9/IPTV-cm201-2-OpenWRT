@@ -36,12 +36,13 @@ print('CM2012_PROXY_POLICY_OK\n');
 // Run the production transaction state machine in real ucode. Every I/O method
 // below is in memory: no downloaded URLs, device files, routes or services change.
 const factory=loadfile('/usr/libexec/cm2012-proxy-service.uc')();
+const state_module=loadfile('/usr/libexec/cm2012-state-lib.uc')();
 function service_io(source) {
  let settings={enabled:'0',revision:'0',subscription_url:'https://example.invalid/sub'},files={},dirs={},fetches=[],clock={now:10};
  files['/etc/config/cm2012_proxy']=sprintf('%J',settings);
  function read(path) {return files[path];}
  function write(path,value) {files[path]=value;}
- return {files,fetches,clock,read,write,
+ let io={files,fetches,clock,read,write,
   exists:function(path){return files[path]!=null || !!dirs[path];},
   mkdir:function(path){if(dirs[path])return false;dirs[path]=true;return true;},
   remove:function(path){files[path]=null;},
@@ -57,7 +58,67 @@ function service_io(source) {
   test:function(path){return true;},run:function(args){return true;},firewall:function(value){},health:function(wait){return true;},
   capture:function(args){return index(args,'rule')>=0?'0: from all lookup local\n5270: from all lookup 52\n32766: from all lookup main\n':'';},
   version:function(){return 'native-fixture';}};
+ let locks=state_module.create({read,write,mkdir:io.mkdir,
+  list:function(path){let result=[];for(let name in keys(files))if(files[name]!=null && index(name,path+'/')==0)push(result,substr(name,length(path)+1));return result;},
+  unlink:function(path){files[path]=null;return true;},
+  rmdir:function(path){if(!dirs[path])return false;dirs[path]=false;return true;}});
+ io.writer_acquire=function(token){return locks.acquire('proxy',token || io.uuid());};
+ io.writer_release=function(handle){return locks.release(handle);};
+ io.writer_owned=function(token){return locks.held_by('proxy',token);};
+ return io;
 }
+for(let enabled in [false,true]) {
+ let io=service_io(raw),service=factory.create(io,lib);
+ if(enabled) {
+  let queued=service.apply({enabled:'1',expected_revision:'0'});
+  if(service.transaction(queued.token).error || service.confirm({token:queued.token}).error)die('Native busy guard setup failed');
+ }
+ let calls=0;io.run=function(args){calls++;return true;};
+ io.mkdir('/etc/cm2012-transaction');service.guard();
+ if(io.exists('/tmp/cm2012-proxy/routing'))die('Native busy guard left active takeover');
+ if(!enabled && calls)die('Native disabled guard reloaded firewall during network rebuild');
+ let initial=calls;service.guard();service.guard();
+ if(calls!=initial)die('Native withdrawn guard repeated firewall reload');
+}
+print('CM2012_PROXY_BUSY_GUARD_NATIVE_OK\n');
+for(let failure in ['withdraw','stop','route','rule']) {
+ let io=service_io(raw),service=factory.create(io,lib),queued=service.apply({enabled:'1',expected_revision:'0'});
+ if(service.transaction(queued.token).error || service.confirm({token:queued.token}).error)die('Native disable setup failed');
+ io.mkdir('/etc/cm2012-transaction');
+ let firewall=io.firewall,run=io.run,capture=io.capture,fail=true,stops=0,withdrawals=0;
+ io.capture=function(args){return index(args,'-j')>=0?'[{"dst":"default","dev":"mihomo0"}]':capture(args);};
+ io.firewall=function(value){withdrawals++;if(fail && failure=='withdraw')die('Injected withdrawal failure');return firewall(value);};
+ io.run=function(args){
+  if(args[0]=='/etc/init.d/cm2012-mihomo' && args[1]=='stop') {
+   stops++;if(!io.exists('/tmp/cm2012-proxy/disable-pending'))die('Native disable marker missing before stop');
+   if(fail && failure=='stop')return false;
+  }
+  if(fail && args[2]==failure && args[3]=='del')return false;
+  return run(args);
+ };
+ let result=service.disable({expected_revision:'1'}),status=service.status();
+ if(!result.error || result.disabled || io.config().enabled!='0' || io.config().revision!='2' ||
+    !stops || !status.disable_pending || status.state!='failed')die('Native incomplete disable reported success');
+ if((failure=='route' || failure=='rule') && !io.exists('/etc/cm2012-proxy/routes.json'))die('Native failed delete lost exact intentions');
+ fail=false;let before_stops=stops,before_withdrawals=withdrawals;
+ service.guard();status=service.status();
+ if(stops!=before_stops || withdrawals!=before_withdrawals || !status.disable_pending || status.state!='failed')
+  die('Native disable retry ignored pending network transaction');
+ io.remove_tree('/etc/cm2012-transaction');service.guard();status=service.status();
+ if(status.disable_pending || status.state!='disabled' || io.config().revision!='2' || stops!=before_stops+1)
+  die('Native disable retry failed');
+ before_stops=stops;before_withdrawals=withdrawals;service.guard();
+ if(stops!=before_stops || withdrawals!=before_withdrawals)die('Native disabled guard repeated cleanup');
+}
+for(let kind in ['route','rule']) {
+ let io=service_io(raw),service=factory.create(io,lib),queued=service.apply({enabled:'1',expected_revision:'0'});
+ if(service.transaction(queued.token).error || service.confirm({token:queued.token}).error)die('Native absent policy setup failed');
+ let run=io.run,capture=io.capture;
+ io.run=function(args){return args[2]==kind && args[3]=='del'?false:run(args);};
+ io.capture=function(args){return index(args,'-j')>=0?'[]':args[3]=='show' && length(args)>4?'':capture(args);};
+ if(!service.disable({expected_revision:'1'}).disabled)die('Native already absent policy rejected idempotent disable');
+}
+print('CM2012_PROXY_DISABLE_RETRY_NATIVE_OK\n');
 for(let provider_maps in [{},{'proxy-providers':null,'rule-providers':null},{'proxy-providers':{},'rule-providers':{}}]) {
  let source=json(sprintf('%J',raw));
  for(let key,value in provider_maps)source[key]=value;
@@ -98,4 +159,38 @@ for(let defer in [false,true]) {
  if(many_io.exists('/etc/cm2012-proxy/update-undo') || many_service.status().state!='active')die('Native update recovery failed');
 }
 print('CM2012_PROXY_NATIVE_RECOVERY_OK\n');
+
+let boot_io=service_io(raw), boot_service=factory.create(boot_io,lib);
+let boot_apply=boot_service.apply({enabled:'1',expected_revision:'0'});
+if(boot_service.transaction(boot_apply.token).error || !boot_service.confirm({token:boot_apply.token}).confirmed)
+ die('Native late-LAN setup failed');
+let saved=boot_io.read('/etc/cm2012-proxy/active.json');
+let lan_ready=false, dns_ready=false, restarts=0, updates=[];
+boot_io.env=function(){
+ if(!lan_ready)die('LAN unavailable');
+ return json(sprintf('%J',env));
+};
+boot_io.health=function(wait){return dns_ready;};
+boot_io.run=function(args){
+ if(args[0]=='/etc/init.d/cm2012-mihomo' && args[1]=='restart') {
+  if(!lan_ready)die('Core restarted before LAN');
+  restarts++;
+  dns_ready=true;
+ }
+ return true;
+};
+boot_io.spawn=function(action,token){if(action=='update')push(updates,token);return true;};
+boot_io.fetch=function(url,work){die('Native recovery attempted a download');};
+if(boot_service.recover().error)die('Native boot cleanup failed');
+for(let t in [14,19,24,29]) {boot_io.clock.now=t;boot_service.guard();}
+if(length(updates) || boot_service.status().routing_ready)die('Native early recovery captured traffic');
+lan_ready=true;
+boot_io.clock.now=34;boot_service.guard();
+if(length(updates)!=1 || boot_service.status().routing_ready)die('Native guard did not queue late-LAN recovery');
+boot_io.clock.now=39;boot_service.guard();
+if(length(updates)!=1 || !boot_service.status().updating)die('Native guard cancelled or duplicated recovery');
+if(!boot_service.update(updates[0]).updated || !boot_service.status().routing_ready ||
+   restarts!=1 || boot_io.read('/etc/cm2012-proxy/active.json')!=saved)
+ die('Native late-LAN recovery failed');
+print('CM2012_LATE_LAN_NATIVE_OK\n');
 print('CM2012_PROXY_NATIVE_SERVICE_OK\n');

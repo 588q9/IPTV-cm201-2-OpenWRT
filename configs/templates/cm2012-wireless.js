@@ -6,7 +6,7 @@
 
 var status = rpc.declare({ object: 'cm2012', method: 'status' });
 var scan = rpc.declare({ object: 'cm2012', method: 'scan' });
-var apply = rpc.declare({ object: 'cm2012', method: 'apply', params: ['ssid', 'key', 'channel', 'enabled', 'uplink', 'upstream_ssid', 'upstream_key', 'eth_role', 'allow_upstream', 'routes_json', 'upstream_sources_json'] });
+var apply = rpc.declare({ object: 'cm2012', method: 'apply', params: ['ssid', 'key', 'channel', 'enabled', 'uplink', 'upstream_ssid', 'upstream_key', 'eth_role', 'allow_upstream', 'routes_json', 'upstream_sources_json', 'ipv6_mode'] });
 var confirm = rpc.declare({ object: 'cm2012', method: 'confirm', params: ['token'] });
 var rollback = rpc.declare({ object: 'cm2012', method: 'rollback', params: ['token'] });
 
@@ -48,9 +48,15 @@ return view.extend({
    else if (!s.pending) {
     token = null; sessionStorage.removeItem('cm2012-token');
    }
+   var v6 = s.ipv6 || {};
+   var ipv6Text = ({off:'关闭',waiting_uplink:'等待上联',uplink:'盒子自身已就绪',blocked:'已阻止'})[v6.state] || '—';
+   if (v6.uplink) ipv6Text += '（' + v6.uplink + '）';
+   if (v6.pd_length != null) ipv6Text += '，委派前缀 /' + v6.pd_length;
+   if (v6.reason) ipv6Text += '，' + v6.reason;
    result.textContent = '热点：' + (s.ap.status || s.ap.state || '未运行') + '，信道 ' + (s.ap.channel || '—') +
     '\n网口：' + ((s.config.eth_role || 'wan') == 'lan' ? 'LAN，桥成员 ' + (s.bridge_members || []).join(', ') : 'WAN，' + (s.ethernet.up ? '已获取地址' : '未启用或等待 DHCP')) +
     '\n无线：' + (s.sta.wpa_state || '未连接') +
+    '\nIPv6：' + ipv6Text +
     '\n客户端：' + Object.keys(s.clients.clients || {}).join(', ') +
     '\n静态路由：' + (s.route_status || []).map(function(r) { return r.target + ' (' + r.interface + ')：' +
       ({installed:'已生效',inactive:'接口不可用，未生效',disabled:'已停用','not-installed':'未生效'}[r.state] || r.state); }).join('\n');
@@ -65,6 +71,7 @@ return view.extend({
    row('热点开关', select('enabled', c.enabled, [['1','启用'],['0','停用']])),
    row('热点信道（有线模式）', select('channel', c.channel, ['1','2','3','4','5','6','7','8','9','10','11','12','13','36','40','44','48','149','153','157','161','165'].map(function(n) { return [n,n]; }))),
    row('上联方式', select('uplink', c.uplink, [['ethernet','有线（可信网络）'],['wifi','无线（限制入站）']])),
+   row('IPv6', select('ipv6_mode', data.ipv6 && data.ipv6.mode === 'uplink' ? 'uplink' : 'off', [['off','关闭'],['uplink','仅盒子自身']])),
    row('网口角色', select('eth_role', c.eth_role || 'wan', [['wan','WAN（有线上联）'],['lan','LAN（连接下游设备）']])),
    row('上游 SSID', input('upstream_ssid', c.upstream_ssid)), row('上游密码', input('upstream_key', '', 'password')),
    E('button', { 'class': 'btn', click: function() {
@@ -86,7 +93,7 @@ return view.extend({
     var values = ['ssid','key','channel','enabled','uplink','upstream_ssid','upstream_key','eth_role','allow_upstream'].map(function(n) { return fields[n].value; });
     values.push(JSON.stringify(routeRows.map(function(controls){
      var r={}; ['target','gateway','interface','metric','enabled'].forEach(function(n){r[n]=controls[n].value.trim();}); return r;
-    })),JSON.stringify(fields.upstream_sources.value.split(/[,\s]+/).filter(Boolean)));
+    })),JSON.stringify(fields.upstream_sources.value.split(/[,\s]+/).filter(Boolean)),fields.ipv6_mode.value);
     apply.apply(null, values).then(function(r) {
      if (r.error) throw new Error(r.error);
      token = r.token; sessionStorage.setItem('cm2012-token', token);

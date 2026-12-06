@@ -72,5 +72,5 @@ let busy = plugin.apply.call({args:{ssid:'CM2012-validation',key:'',channel:'153
  routes_json:'[]',upstream_sources_json:'[]'}});
 unlink(path + '/token'); rmdir(path);
 if (observed != token) die('新管理地址不能获取当前确认事务');
-if (!busy.error || index(busy.error,'已有设置')<0) die('并发事务没有被拒绝');
+if (!busy.error || index(busy.error,'等待确认')<0) die('并发事务没有被拒绝');
 printf('CM_RPC_VALIDATION_OK (%d invalid apply cases)\n', length(cases));

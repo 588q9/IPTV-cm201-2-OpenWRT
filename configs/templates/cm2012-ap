@@ -2,8 +2,67 @@
 START=96
 STOP=15
 USE_PROCD=1
+# Match both the exact project argv and process start time before signalling.
+_cm_ap_identity() {
+ ucode /usr/libexec/cm2012-runtime.uc process-identity "$1"
+}
+_cm_ap_processes() {
+ ucode /usr/libexec/cm2012-runtime.uc process-list
+}
+_cm_ap_has_worker() {
+ local entry
+ for entry in $(_cm_ap_processes); do case "$entry" in *:worker:*) return 0;; esac;done
+ return 1
+}
+_cm_ap_has_children() {
+ local entry
+ for entry in $(_cm_ap_processes); do case "$entry" in *:host:*|*:sta:*) return 0;; esac;done
+ return 1
+}
+_cm_ap_signal_children() {
+ local signal="$1" entry pid identity
+ case "$signal" in TERM|KILL) ;; *) return 1;; esac
+ for entry in $(_cm_ap_processes); do
+  case "$entry" in *:host:*|*:sta:*) ;; *) continue;; esac
+  pid=${entry%%:*};identity=${entry#*:}
+  [ "$(_cm_ap_identity "$pid")" = "$identity" ] || continue
+  kill "-$signal" "$pid" 2>/dev/null || true
+ done
+}
+_cm_ap_pause() {
+ [ -f /usr/libexec/cm2012-ipv6.uc ] || return 0
+ local attempt=0
+ while [ "$attempt" -lt 5 ]; do
+  if ucode /usr/libexec/cm2012-ipv6.uc pause; then return 0;fi
+  attempt=$((attempt+1));sleep 1
+ done
+ return 1
+}
+service_stopped() {
+ local attempt=0
+ ucode /usr/libexec/cm2012-runtime.uc process-list >/dev/null || return 1
+ _cm_ap_pause || return 1
+ # procd deletion is asynchronous. Do not rebuild a bridge while cleanup runs.
+ while _cm_ap_has_worker; do
+  attempt=$((attempt+1));[ "$attempt" -le 25 ] || return 1
+  sleep 1
+ done
+ # Older instances may already have lost their parent to procd's former 5s limit.
+ _cm_ap_signal_children TERM
+ attempt=0
+ while _cm_ap_has_children && [ "$attempt" -lt 5 ]; do attempt=$((attempt+1));sleep 1;done
+ _cm_ap_signal_children KILL
+ attempt=0
+ while _cm_ap_has_children; do
+  attempt=$((attempt+1));[ "$attempt" -le 3 ] || return 1
+  sleep 1
+ done
+}
 start_service() {
  local module attempt=0
+ _cm_ap_processes >/dev/null || return 1
+ if _cm_ap_has_worker || _cm_ap_has_children; then return 1; fi
+ _cm_ap_pause || return 1
  for module in cfg80211 hi_sdio_detect wlan_mt7668_sdio; do
   [ -d "/sys/module/$module" ] || insmod "/lib/modules/3.18.24_hi3798mv2x/$module.ko" || return 1
  done
@@ -15,7 +74,9 @@ start_service() {
  procd_set_param command /usr/libexec/cm2012-wifi run
  procd_set_param file /etc/config/cm2012
  procd_set_param respawn 3600 5 5
+ procd_set_param term_timeout 20
  procd_close_instance
 }
-reload_service() { stop; start; }
+reload_service() { stop && start; }
+restart() { stop "$@" && start "$@"; }
 service_triggers() { procd_add_reload_trigger cm2012; }

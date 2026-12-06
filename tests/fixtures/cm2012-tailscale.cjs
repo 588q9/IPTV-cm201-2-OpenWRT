@@ -73,15 +73,18 @@ const rpcFile=path.join(__dirname,'../../configs/templates/cm2012-tailscale-rpc.
 assert.ok(fs.existsSync(rpcFile),'Tailscale RPC implementation is required');
 const rpcSource=fs.readFileSync(rpcFile,'utf8').replace(/^import .*;$/gm,'')
  .replace(/for \(let (\w+) in /g,'for (let $1 of ').replace(/0700/g,'0o700');
-function rpcFixture(pending=false) {
- const writes=[],commands=[],db={enabled:'0',allowed_sources:[],management_ports:[]};
- const c={load:()=>true,get:(p,s,o)=>db[o],set:(p,s,o,v)=>{writes.push([o,v]);db[o]=v;return true},commit:()=>true};
- const plugin=new Function('readfile','mkdir','rmdir','stat','cursor','connect','loadfile','system','json','sprintf',
- 'type','length','match','trim','popen',rpcSource)(()=>null,()=>true,()=>true,
- p=>pending&&p==='/etc/cm2012-transaction'?{}:null,()=>c,
- ()=>({call:()=>lan}),()=>()=>lib,cmd=>{commands.push(cmd);return 0},JSON.parse,
- (s,v)=>JSON.stringify(v),v=>Array.isArray(v)?'array':typeof v,v=>v.length,(v,r)=>v.match(r),v=>v.trim(),()=>null).cm2012_tailscale;
- return {plugin,writes,commands};
+function rpcFixture(pending=false,initial={},fail={}) {
+ const writes=[],commands=[],db={enabled:'0',...initial};
+ const c={load:()=>true,get:(p,s,o)=>db[o]??null,
+  set(p,s,o,v){if(Array.isArray(v)&&v.length===0)return false;writes.push([o,v]);db[o]=v;return true},
+  delete(p,s,o){if(fail.delete)return false;delete db[o];return true},commit:()=>true};
+ const runtime=require('./device-state-io.cjs').stateIO();
+ const globals={...runtime,cursor:()=>c,connect:()=>({call:()=>lan}),popen:()=>null,
+  stat:p=>pending&&p==='/etc/cm2012-transaction'?{}:null,
+  loadfile:name=>()=>name.includes('tailscale-lib')?lib:runtime.load(name),
+  system:cmd=>{commands.push(cmd);return 0}};
+ const plugin=new Function(...Object.keys(globals),rpcSource)(...Object.values(globals)).cm2012_tailscale;
+ return {plugin,writes,commands,db};
 }
 const request={args:{enabled:'1',allowed_sources_json:'["100.80.0.2/32"]',management_ports_json:'["22"]'}};
 let rpc=rpcFixture(true);assert.ok(rpc.plugin.apply.call(request).error);assert.deepEqual(rpc.writes,[]);
@@ -90,4 +93,11 @@ assert.deepEqual(rpc.writes,[]);
 rpc=rpcFixture();assert.equal(rpc.plugin.apply.call(request).error,undefined);
 assert.deepEqual(rpc.writes,[['enabled','1'],['allowed_sources',['100.80.0.2/32']],['management_ports',['22']]]);
 assert.ok(rpc.commands.includes('/usr/libexec/cm2012-tailscale reconcile >/dev/null 2>&1'));
+const empty={args:{enabled:'0',allowed_sources_json:'[]',management_ports_json:'[]'}};
+rpc=rpcFixture();assert.equal(rpc.plugin.apply.call(empty).saved,true,'missing empty lists must save');
+rpc=rpcFixture(false,{allowed_sources:['100.80.0.2/32'],management_ports:['22']});
+assert.equal(rpc.plugin.apply.call(empty).saved,true,'clearing existing lists must save');
+assert.equal(rpc.db.allowed_sources,undefined);assert.equal(rpc.db.management_ports,undefined);
+rpc=rpcFixture(false,{allowed_sources:['100.80.0.2/32']},{delete:true});
+assert.ok(rpc.plugin.apply.call(empty).error,'failed removal must reject save');assert.deepEqual(rpc.commands,[]);
 console.log('TAILSCALE_POLICY_OK');

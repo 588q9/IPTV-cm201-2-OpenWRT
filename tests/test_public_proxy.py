@@ -13,6 +13,12 @@ from cm2012 import proxy
 
 
 class ProxyTests(unittest.TestCase):
+    def test_extracted_production_modules(self):
+        result = subprocess.run([shutil.which('node'), str(ROOT / 'tests/fixtures/cm2012-modules.cjs')],
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(b'PRODUCTION_MODULE_BOUNDARIES_OK', result.stdout)
+
     def test_geoip_locked_native_asset(self):
         result = subprocess.run([shutil.which("node"), str(ROOT / "tests/fixtures/cm2012-geoip.cjs")], capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

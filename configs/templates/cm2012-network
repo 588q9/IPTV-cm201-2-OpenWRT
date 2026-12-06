@@ -78,8 +78,8 @@ reload_network() {
  /etc/init.d/cm2012-ap stop || return 1
  ifdown lan || return 1
  ubus call network reload >/dev/null || return 1
- /etc/init.d/firewall restart || return 1
- /etc/init.d/cm2012-ap restart || return 1
+ CM2012_PROXY_FIREWALL=1 /etc/init.d/firewall restart || return 1
+ /etc/init.d/cm2012-ap start || return 1
  /etc/init.d/dnsmasq restart || return 1
 }
 ready() {
@@ -90,6 +90,9 @@ ready() {
  enabled=$(uci -q get cm2012.ap.enabled || echo 1)
  uplink=$(uci -q get cm2012.settings.uplink || echo ethernet)
  [ -s "$state/ready" ] || return 1
+ if [ "$enabled" = 1 ]; then
+  ubus -t 3 call hostapd.ap0 get_status | grep -q 'ENABLED' || return 1
+ fi
  if [ "$role" = lan ]; then
   [ -d /sys/class/net/br-lan/brif/eth0 ] || return 1
   if [ "$enabled" = 1 ]; then [ -d /sys/class/net/br-lan/brif/ap0 ] || return 1; fi
@@ -103,6 +106,9 @@ ready() {
  fi
  pidof dnsmasq >/dev/null || return 1
  /sbin/fw3 print >/dev/null 2>&1 || return 1
+ if [ "$(uci -q get cm2012.settings.ipv6_mode)" = uplink ]; then
+  /usr/libexec/cm2012-wifi ipv6-firewall-ready || return 1
+ fi
 }
 monotonic() { local up rest; read up rest < /proc/uptime; printf '%s' "${up%%.*}"; }
 group_active() {

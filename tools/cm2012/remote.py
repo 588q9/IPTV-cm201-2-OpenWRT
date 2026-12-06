@@ -39,4 +39,6 @@ def runtime_files(root):
     from .tailscale import runtime_files as tailscale_files
     from .proxy import runtime_files as proxy_files
     return merge_files(tailscale_files(root), proxy_files(root), load_templates(
-        root / 'configs/templates', [('cm2012-remote', 'usr/libexec/cm2012-remote', 0o755)]))
+        root / 'configs/templates', [('cm2012-remote', 'usr/libexec/cm2012-remote', 0o755),
+                                    ('cm2012-remote-guard', 'etc/init.d/cm2012-remote-guard', 0o755)]),
+        {'etc/rc.d/S97cm2012-remote-guard': Entry(stat.S_IFLNK | 0o777, b'../init.d/cm2012-remote-guard')})

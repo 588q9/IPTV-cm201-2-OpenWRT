@@ -6,6 +6,8 @@ import { connect } from 'ubus';
 const root='/etc/cm2012-proxy', state='/tmp/cm2012-proxy';
 const lib=loadfile('/usr/libexec/cm2012-proxy-lib.uc')();
 const factory=loadfile('/usr/libexec/cm2012-proxy-service.uc')();
+const state_module=loadfile('/usr/libexec/cm2012-state-lib.uc')();
+const process_module=loadfile('/usr/libexec/cm2012-process-lib.uc')();
 function quote(v) {return "'"+replace(''+v,/'/g,"'\\''")+"'";}
 function command(a) {let s=[];for(let v in a)push(s,quote(v));return join(' ',s);}
 function run(a) {return system('CM2012_PROXY_FIREWALL=1 '+command(a)+' </dev/null >/dev/null 2>&1')==0;}
@@ -14,10 +16,10 @@ function capture(a) {
  let v=p.read('all'), code=p.close();if(code!=0)die('Command failed');return v;
 }
 function write(path,value) {
- let temp=path+'.new',f=open(temp,'w',0600);if(!f)die('File unavailable');
- let n=f.write(value),closed=f.close();
- if(n!=length(value) || !closed || !chmod(temp,0600) || !rename(temp,path))die('Atomic write failed');
+ state_module.atomic_write({open,chmod,rename,unlink},path,value);
 }
+const writer_locks=state_module.create({read:readfile,write,list:lsdir,unlink,rmdir,
+ mkdir:function(p){return mkdir(p,0700);}});
 function remove_tree(path) {
  // All callers pass these fixed module-owned directories, never request paths.
  if(!match(path,/^(\/etc\/cm2012-proxy-transaction(\/decision.lock)?|\/etc\/cm2012-proxy\/update-undo|\/tmp\/cm2012-proxy\/update|\/tmp\/cm2012-wifi\/apply.lock)$/))die('Removal outside module directory');
@@ -71,85 +73,7 @@ function secret() {
  }
  return value;
 }
-function provider_cache_now() {
- let value=match(readfile('/proc/uptime')||'',/^([0-9]{1,12})(\.[0-9]+)? /);return value?int(value[1]):null;
-}
-function provider_cache_lock() {
- // A busy or interrupted cache owner only disables this optional optimization.
- try {return mkdir(state+'/provider-cache.lock',0700);}catch(error) {return false;}
-}
-function provider_cache_unlock() {try {rmdir(state+'/provider-cache.lock');}catch(error) {}}
-function provider_cache_drop(key) {
- if(!match(key,/^[a-f0-9]{64}$/))return false;
- let ok=true;
- for(let suffix in ['.body','.meta','.body.new','.meta.new']) {
-  let path=state+'/provider-cache/'+key+suffix;if(lstat(path) && !unlink(path))ok=false;
- }
- return ok;
-}
-function provider_cache_remove(key) {
- if(!provider_cache_lock())return;
- try {provider_cache_drop(key);}catch(error) {}
- provider_cache_unlock();
-}
-function provider_cache_trim(cache,extra,count) {
- while(cache.bytes+extra>16777216 || cache.count+count>64) {
-  let oldest=null;for(let row in cache.rows)if(!row.removed && (!oldest || row.created<oldest.created))oldest=row;
-  if(!oldest || !provider_cache_drop(oldest.key))return false;
-  oldest.removed=true;cache.bytes-=oldest.bytes;cache.count--;
- }
- return true;
-}
-function provider_cache_scan(wanted) {
- let directory=state+'/provider-cache',now=provider_cache_now(),s=lstat(directory);
- if(now==null || (s && s.type!='directory'))return null;
- if(!s && !mkdir(directory,0700))return null;
- if(!chmod(directory,0700))return null;
- let files=lsdir(directory),seen={},rows=[],bytes=0;
- if(type(files)!='array' || length(files)>512)return null;
- for(let name in files) {
-  let m=match(name,/^([a-f0-9]{64})\.(body|meta)(\.new)?$/);if(!m || m[0]!=name)return null;seen[m[1]]=true;
- }
- for(let key in keys(seen)) {
-  let prefix=directory+'/'+key,body=lstat(prefix+'.body'),meta=lstat(prefix+'.meta'),record=null,source=null;
-  if(body?.type=='file' && meta?.type=='file' && body.size>0 && body.size<=4194304 && meta.size>0 && meta.size<=512 &&
-     !lstat(prefix+'.body.new') && !lstat(prefix+'.meta.new')) {
-   try {
-    record=json(readfile(prefix+'.meta'));
-    if(type(record)!='object' || length(keys(record))!=3 || type(record.created)!='int' || record.created<0 || record.created>now || now-record.created>=3600 ||
-       type(record.size)!='int' || record.size!=body.size || type(record.hash)!='string' || !match(record.hash,/^[a-f0-9]{64}$/))record=null;
-    if(record) {source=readfile(prefix+'.body');if(type(source)!='string' || length(source)!=record.size || sha256(source)!=record.hash)record=null;}
-   } catch(error) {record=null;}
-  }
-  if(!record) {if(!provider_cache_drop(key))return null;continue;}
-  let size=body.size+meta.size;bytes+=size;push(rows,{key,created:record.created,bytes:size,source:key==wanted?source:null});
- }
- let cache={rows,bytes,count:length(rows),now};return provider_cache_trim(cache,0,0)?cache:null;
-}
-function provider_cache_get(key) {
- if(!provider_cache_lock())return null;
- let source=null;
- try {
-  let cache=provider_cache_scan(key);
-  if(cache)for(let row in cache.rows)if(!row.removed && row.key==key)source=row.source;
- } catch(error) {}
- provider_cache_unlock();return source;
-}
-function provider_cache_store(key,source) {
- let cache=provider_cache_scan();if(!cache)return;
- for(let row in cache.rows)if(!row.removed && row.key==key) {if(!provider_cache_drop(key))return;row.removed=true;cache.bytes-=row.bytes;cache.count--;}
- let record=sprintf('%J',{created:cache.now,size:length(source),hash:sha256(source)});
- if(!provider_cache_trim(cache,length(source)+length(record),1))return;
- let prefix=state+'/provider-cache/'+key;
- write(prefix+'.body',source);write(prefix+'.meta',record);
-}
-function provider_cache_put(key,source) {
- if(!match(key,/^[a-f0-9]{64}$/) || type(source)!='string' || !length(source) || length(source)>4194304 || !provider_cache_lock())return;
- try {
-  provider_cache_store(key,source);
- } catch(error) {try {provider_cache_drop(key);}catch(cleanup) {}}
- provider_cache_unlock();
-}
+const provider_cache=loadfile('/usr/libexec/cm2012-provider-cache.uc')().create({readfile,mkdir,rmdir,lstat,unlink,lsdir,chmod,sha256,write},state);
 function fetch(url,work,format,purpose) {
  if(format==null)format='yaml';
  if(format!='yaml' && format!='text')die('Rule provider format unsupported');
@@ -169,10 +93,10 @@ function fetch(url,work,format,purpose) {
  }
  let api=purpose=='rule' && config().github_rule_api===true?lib.github_rule_api(url):null,key=api?sha256(format+'\n'+url):null;
  if(api) {
-  let cached=provider_cache_get(key);
+  let cached=provider_cache.get(key);
   if(cached!=null) {
    try {write(work+'/download.yaml',cached);return parse();}
-   catch(error) {unlink(work+'/download.yaml');unlink(work+'/download.json');provider_cache_remove(key);}
+   catch(error) {unlink(work+'/download.yaml');unlink(work+'/download.json');provider_cache.remove(key);}
   }
  }
  // Keep the full URL out of process arguments and diagnostics.
@@ -188,7 +112,7 @@ function fetch(url,work,format,purpose) {
   let failures={'6':'Subscription DNS failed','22':'Subscription HTTP failed','28':'Subscription timed out','124':'Subscription timed out','35':'Subscription TLS failed','60':'Subscription certificate failed','69':'GitHub rule API rate limited'};
   die(failures[''+code] || 'Subscription download failed');
  }
- let source=api?readfile(work+'/download.yaml'):null,result=parse();if(api)provider_cache_put(key,source);return result;
+ let source=api?readfile(work+'/download.yaml'):null,result=parse();if(api)provider_cache.put(key,source);return result;
 }
 function firewall(wanted) {
  let c=cursor();if(!c.load('firewall'))die('Firewall unavailable');
@@ -209,7 +133,14 @@ function health(wait) {
   let address=split(active.dns?.listen||'',':')[0];if(!match(address,/^[0-9.]+$/))return false;
   let ok=stat('/sys/class/net/mihomo0') && run(['pidof','mihomo']) && run(['timeout','3','/usr/libexec/cm2012-proxy-fetch','health']);
   if(ok) {
-   try {let answer=capture(['timeout','2','drill','-p','1053','@'+address,'cm2012-proxy-health.invalid','A']);if(match(answer,/198\.18\.0\.1/))return true;}catch(error){}
+   try {
+    let ready=true;
+    for(let transport in ['-u','-t']) {
+     let answer=capture(['timeout','2','drill',transport,'-p','1053','@'+address,'cm2012-proxy-health.invalid','A']);
+     if(!match(answer,/\ncm2012-proxy-health\.invalid\.[ \t]+[0-9]+[ \t]+IN[ \t]+A[ \t]+198\.18\.0\.1([ \t\r]*\n|$)/)) {ready=false;break;}
+    }
+    if(ready)return true;
+   }catch(error){}
   }
   if(tries>0)run(['sleep','1']);
  }
@@ -242,6 +173,9 @@ let io={read:readfile,write,exists:function(p){return !!stat(p);},mkdir:function
  copy:function(a,b){let v=readfile(a);if(v==null)return false;write(b,v);return true;},sync:function(){if(!run(['sync']))die('Sync failed');},
  decision_lock,decision_unlock,config,save,restore_config:function(){return true;},uuid:function(){return trim(readfile('/proc/sys/kernel/random/uuid')||'');},
  now:function(){return int(split(readfile('/proc/uptime')||'0',' ')[0]);},run,capture,env,secret,fetch,firewall,health,external_health,flush_dns,
+ writer_acquire:function(token){return writer_locks.acquire('proxy',token || trim(readfile('/proc/sys/kernel/random/uuid') || ''));},
+ writer_release:function(handle){return writer_locks.release(handle);},
+ writer_owned:function(token){return writer_locks.held_by('proxy',token);},
  test:function(file){return system('SAFE_PATHS=/www/metacubexd:/usr/share/cm2012/geodata timeout 20 /usr/bin/mihomo -t -d '+root+' -f '+quote(file)+' </dev/null >/dev/null 2>&1')==0;},
  ensure_guard:function(){
   if(run(['/etc/init.d/cm2012-proxy-guard','running']))return true;
@@ -261,8 +195,7 @@ let io={read:readfile,write,exists:function(p){return !!stat(p);},mkdir:function
   if(!match(pid,/^[1-9][0-9]{0,6}$/))return false;
   if(record && (record.pid!=pid || type(record.start)!='string'))return false;
   function process(id) {
-   let row=match(readfile('/proc/'+id+'/stat')||'',/^[0-9]+ \([^)]*\) (.*)$/);if(!row)return null;
-   let f=split(row[1],' ');return {state:f[0],group:f[2],session:f[3],start:f[19]||''};
+   return process_module.parse(readfile('/proc/'+id+'/stat'));
   }
   function members() {
    let found=[];for(let id in lsdir('/proc')||[])if(match(id,/^[0-9]+$/)) {
@@ -284,7 +217,7 @@ let io={read:readfile,write,exists:function(p){return !!stat(p);},mkdir:function
    if(!length(members())) {
     if(trim(readfile(file)||'')==pid)unlink(file);
     unlink(stopping);
-    if(readfile('/tmp/cm2012-wifi/apply.lock/proxy-owner')==token)remove_tree('/tmp/cm2012-wifi/apply.lock');
+    if(writer_locks.held_by('proxy',token) && !writer_locks.release({owner:'proxy',token}))return false;
     return true;
    }
    if(i==20)run(['kill','-KILL','-'+pid]);

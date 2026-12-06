@@ -10,5 +10,6 @@ def create_private_job(link, path):
     """
     if not isinstance(path, str) or not re.fullmatch(r'/tmp/cm2012-build-[a-z0-9]{1,64}', path):
         raise ValueError('Private job must use a single /tmp/cm2012-build-* directory')
+    # The locked BusyBox root has ls but does not ship the stat applet.
     link.command('( test "$(id -u)" = 0 && umask 077 && mkdir -m 700 ' + path +
-                 ' && test "$(stat -c %a ' + path + ')" = 700 )')
+                 ' && case "$(LC_ALL=C ls -ld ' + path + ')" in "drwx------ "*) true;; *) false;; esac )')

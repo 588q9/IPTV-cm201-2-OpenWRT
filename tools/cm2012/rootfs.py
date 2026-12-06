@@ -4,7 +4,7 @@ import posixpath
 import shlex
 import stat
 
-from .archives import Entry, read_tar_bytes, tar_bytes
+from .archives import Entry, normalize_entries, read_tar_bytes
 from .elf import elf_info
 from .hardware import MODULES, FIRMWARE, validate_support
 from .resources import read_lock, verify_resource
@@ -90,11 +90,12 @@ def validate_root(entries):
                 'usr/sbin/xtables-legacy-multi', 'sbin/fw3', 'usr/libexec/cm2012-wifi',
                 'usr/libexec/cm2012-wpa-control', 'usr/libexec/cm2012-net-probe',
                 'usr/libexec/cm2012-serial-transfer', 'etc/init.d/firewall', 'etc/init.d/sysntpd',
-                'usr/libexec/cm2012-network', 'etc/init.d/cm2012-network-guard')
+                'usr/libexec/cm2012-network', 'etc/init.d/cm2012-network-guard',
+                'usr/sbin/odhcp6c', 'usr/sbin/odhcpd', 'lib/netifd/dhcpv6.script')
     needed = programs + ('etc/config/cm2012', 'usr/share/rpcd/ucode/cm2012',
               'usr/libexec/cm2012-wireless-lib.uc', 'usr/libexec/cm2012-supplicant.uc',
               'usr/libexec/cm2012-network-lib.uc', 'usr/libexec/cm2012-network-restore.uc',
-              'etc/rc.d/S18cm2012-network-guard',
+              'etc/rc.d/S18cm2012-network-guard', 'lib/netifd/proto/dhcpv6.sh',
               'usr/share/rpcd/acl.d/luci-app-cm2012.json',
               'usr/share/luci/menu.d/luci-app-cm2012.json',
               'www/luci-static/resources/view/cm2012/wireless.js',
@@ -153,7 +154,7 @@ def make_seed(root, stock, config):
     shadow = official['etc/shadow'].data.decode().splitlines()
     shadow = [f"root:{config['root_hash']}:0:0:99999:7:::" if s.startswith('root:') else s for s in shadow]
     seed['etc/shadow'] = Entry(stat.S_IFREG | 0o600, ('\n'.join(shadow) + '\n').encode())
-    return read_tar_bytes(tar_bytes(seed))
+    return normalize_entries(seed)
 
 
 def make_overlay(root, config, binaries):
@@ -173,4 +174,4 @@ def make_overlay(root, config, binaries):
             overlay[target] = Entry(stat.S_IFREG | 0o755, binaries[name].read_bytes())
     if 'serial-transfer' in binaries:
         overlay['usr/libexec/cm2012-serial-transfer'] = Entry(stat.S_IFREG | 0o755, binaries['serial-transfer'].read_bytes())
-    return read_tar_bytes(tar_bytes(overlay))
+    return normalize_entries(overlay)

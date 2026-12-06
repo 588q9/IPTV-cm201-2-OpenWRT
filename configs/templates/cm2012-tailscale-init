@@ -18,5 +18,9 @@ start_service() {
  procd_close_instance
  rm -f /var/run/cm2012-tailscale/restart-required
 }
-stop_service() { /usr/libexec/cm2012-tailscale clear; }
+stop_service() {
+ cm2012_clear_result=1
+ if /usr/libexec/cm2012-tailscale clear; then cm2012_clear_result=0; else return 1; fi
+}
+service_stopped() { [ "${cm2012_clear_result:-1}" = 0 ]; }
 reload_service() { /usr/libexec/cm2012-tailscale reconcile; }

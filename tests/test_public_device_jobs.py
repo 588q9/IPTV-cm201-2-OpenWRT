@@ -43,7 +43,12 @@ class DeviceJobTests(unittest.TestCase):
 umask 022
 id() { printf '%s\\n' "$IDENTITY"; }
 mkdir() { printf 'MKDIR %s\\n' "$*"; [ "$EXISTS" != 1 ]; }
-stat() { printf '%s\\n' "$MODE"; }
+stat() { return 127; }
+ls() {
+ [ "$1" = -ld ] || return 1
+ case "$MODE" in 700) echo 'drwx------ 2 root root 40 mock /tmp/job';;
+  *) echo 'drwxr-xr-x 2 root root 40 mock /tmp/job';; esac
+}
 '''
         import os
         result = subprocess.run([shutil.which('sh')], text=True, capture_output=True,

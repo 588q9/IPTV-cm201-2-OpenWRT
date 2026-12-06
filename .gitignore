@@ -77,6 +77,7 @@
 /docs/superpowers/specs/*
 !/docs/superpowers/specs/2026-10-07-public-build-design.md
 !/docs/superpowers/specs/2026-11-01-release-readiness-design.md
+!/docs/superpowers/specs/2026-11-16-cm2012-ipv6-design.md
 !/docs/superpowers/plans/
 /docs/superpowers/plans/*
 !/docs/superpowers/plans/2026-10-07-public-build-plan.md
@@ -84,8 +85,11 @@
 !/docs/superpowers/plans/2026-10-24-cm2012-tls-entropy-fix.md
 !/docs/superpowers/plans/2026-10-25-cm2012-provider-preparation.md
 !/docs/superpowers/plans/2026-11-01-release-readiness.md
+!/docs/superpowers/plans/2026-11-16-cm2012-ipv6-rollout.md
 !/tests/device/cm2012-tailscale.uc
+!/tests/device/cm2012-tailscale-rpc.uc
 !/tests/device/cm2012-proxy.uc
+!/tests/device/cm2012-runtime.uc
 !/.github/
 **/__pycache__/
 *.pyc

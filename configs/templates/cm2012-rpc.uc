@@ -1,5 +1,5 @@
 'use strict';
-import { readfile, open, mkdir, chmod, popen, lsdir } from 'fs';
+import { readfile, open, mkdir, chmod, popen, lsdir, rmdir, rename, unlink } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
@@ -8,12 +8,12 @@ const wireless = loadfile('/usr/libexec/cm2012-wireless-lib.uc')();
 const network = loadfile('/usr/libexec/cm2012-network-lib.uc')();
 const journal = '/etc/cm2012-transaction';
 const writer_lock = '/tmp/cm2012-wifi/apply.lock';
+const state_module=loadfile('/usr/libexec/cm2012-state-lib.uc')();
 function write(path, value) {
- let f = open(path, 'w', 0600);
- if (!f) die('无法写入事务文件');
- let written = f.write(value), closed = f.close();
- if (written != length(value) || !closed || !chmod(path,0600)) die('无法写入事务文件');
+ state_module.atomic_write({open,chmod,rename,unlink},path,value);
 }
+const writer=state_module.create({read:readfile,write,list:lsdir,rmdir,unlink,
+ mkdir:function(p){return mkdir(p,0700);}});
 function abort_error(message) {
  if (system('/usr/libexec/cm2012-network abort') != 0)
   return {error:message + ' 恢复失败，事务记录已保留，请修复后重试恢复。'};
@@ -46,6 +46,38 @@ function route_status(c,b) {
  }
  return result;
 }
+function ip_output(args) {
+ let f = popen('/sbin/ip ' + args + ' 2>/dev/null');
+ if (!f) return '';
+ let value = f.read('all');
+ f.close();
+ return value || '';
+}
+function kernel_routed(device,address,gateway) {
+ // Only a project device and validated IPv6 literals reach this function.
+ let ready = false;
+ for (let line in split(ip_output('-o -6 addr show dev ' + device + ' scope global'),'\n')) {
+  let addr = match(line,/ inet6 ([a-f0-9:]+)\//i);
+  if (addr && addr[1] == address && !match(line,/ (tentative|deprecated|dadfailed)( |$)/)) ready = true;
+ }
+ if (!ready) return false;
+ let route = ip_output('-6 route get 2000::1 from ' + address);
+ let via = match(route,/ via ([a-f0-9:]+) +dev ([a-z0-9_-]+)( |\n|$)/i);
+ return via && via[1] == gateway && via[2] == device;
+}
+function ipv6_status(c,b) {
+ let mode = network.ipv6_mode(c);
+ let selection = network.ipv6_selection(mode,c.get('cm2012','settings','uplink') || 'ethernet',
+  c.get('cm2012','settings','eth_role') || 'wan');
+ let parent = {}, child = {};
+ if (mode == 'uplink' && selection.child) {
+  selection.owned = c.get('network',selection.child,'cm2012_ipv6') == '1';
+  selection.blocked = readfile('/tmp/cm2012-wifi/ipv6.blocked') != null;
+  parent = b.call('network.interface.' + selection.parent,'status',{}) || {};
+  child = b.call('network.interface.' + selection.child,'status',{}) || {};
+ }
+ return network.ipv6_status(selection,parent,child,kernel_routed);
+}
 return { cm2012: {
  status: { call: function() {
   let c = cursor(), b = connect();
@@ -68,6 +100,7 @@ return { cm2012: {
    lan: b.call('network.interface.lan','status',{}) || {},
    bridge_members: lsdir('/sys/class/net/br-lan/brif') || [],
    route_status: route_status(c,b),
+   ipv6: ipv6_status(c,b),
    wireless: b.call('network.interface.wwan', 'status', {}) || {}, sta,
    pending: !!readfile(pending + '/token'),
    pending_token: trim(readfile(pending + '/token') || '')
@@ -85,7 +118,7 @@ return { cm2012: {
   return { networks };
  } },
  apply: { args: { ssid: '', key: '', channel: '', enabled: '', uplink: '', upstream_ssid: '', upstream_key: '',
-   eth_role: '', allow_upstream: '', routes_json: '', upstream_sources_json: '' }, call: function(request) {
+   eth_role: '', allow_upstream: '', routes_json: '', upstream_sources_json: '', ipv6_mode: '' }, call: function(request) {
   let a = request.args, c = cursor();
   if (!load_configs(c)) return {error:'无法读取网络配置，未应用更改。'};
   let apkey = a.key || c.get('cm2012', 'ap', 'key');
@@ -93,6 +126,7 @@ return { cm2012: {
   // Missing new arguments from an older client preserve existing settings.
   let cfg = network.validate({ eth_role: a.eth_role || c.get('cm2012','settings','eth_role') || 'wan',
    uplink: a.uplink, allow_upstream: a.allow_upstream || c.get('cm2012','settings','allow_upstream') || '0',
+   ipv6_mode: index(keys(a),'ipv6_mode') >= 0 ? a.ipv6_mode : network.ipv6_mode(c),
    routes_json: a.routes_json || sprintf('%J', network.routes(c)),
    upstream_sources_json: a.upstream_sources_json || sprintf('%J', c.get('cm2012','settings','upstream_sources') || []) });
   if (cfg.error) return cfg;
@@ -105,17 +139,18 @@ return { cm2012: {
    return { error: '参数无效：SSID 最多 32 字节，WPA2 密码 8–63 字节，禁止控制字符。' };
   // 每次申请独占锁；拒绝覆盖尚未确认的事务。
   mkdir('/tmp/cm2012-wifi', 0700);
-  if (!mkdir(writer_lock,0700)) return {error:'网络配置操作忙，请稍后重试。'};
+  let token=trim(readfile('/proc/sys/kernel/random/uuid') || '');
+  let handle=writer.acquire('network',token);
+  if (!handle) return {error:'网络配置操作忙，请稍后重试。'};
   // 与代理、Tailscale 共用短锁；持久事务建立后由 journal/pending 接管互斥。
   if (lsdir('/etc/cm2012-proxy-transaction') != null || lsdir(journal) != null || !mkdir(pending,0700)) {
-   system('rmdir /tmp/cm2012-wifi/apply.lock');
+   writer.release(handle);
    return {error:'已有网络或代理设置等待确认或恢复。'};
   }
-  let token = trim(readfile('/proc/sys/kernel/random/uuid'));
   if (!match(token, /^[a-f0-9-]{36}$/) || system('/usr/libexec/cm2012-network prepare ' + token) != 0) {
-   system('rm -rf /tmp/cm2012-wifi/pending; rmdir /tmp/cm2012-wifi/apply.lock'); return { error: '无法备份配置，未应用更改。' };
+   system('rm -rf /tmp/cm2012-wifi/pending');writer.release(handle);return { error: '无法备份配置，未应用更改。' };
   }
-  if (system('rmdir /tmp/cm2012-wifi/apply.lock') != 0) return abort_error('无法释放配置写入锁。');
+  if (!writer.release(handle)) return abort_error('无法释放配置写入锁。');
   let rendered = network.configure(c,cfg);
   if (rendered.error) return abort_error(rendered.error);
   try {

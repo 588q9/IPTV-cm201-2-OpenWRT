@@ -91,11 +91,15 @@ class BuildTests(unittest.TestCase):
                   patch.object(module, 'make_seed', return_value={}),
                   patch.object(module, 'make_overlay', return_value={}),
                   patch.object(module, 'read_lock', return_value=locks),
+                  patch.object(module, 'tar_bytes', wraps=module.tar_bytes) as encoded,
                   patch.object(module, 'check_device'), patch.object(module, 'active_snapshot'),
                   patch('cm2012.ssh_link.SSHLink', return_value=Device()),
                   patch.object(module, 'create_private_job') as private_job):
                 with self.assertRaises(PayloadCaptured):
                     module.build(root, {}, {}, root / 'output', ssh_host='fixture')
+                # The seed and overlay are encoded once each; the outer payload
+                # must be encoded only once after in-memory normalization.
+                self.assertEqual(encoded.call_count, 3)
         private_job.assert_called_once()
         self.assertRegex(private_job.call_args.args[1], r'^/tmp/cm2012-build-[a-z0-9]+$')
         self.assertNotIn('packages.list', captured)
@@ -167,6 +171,8 @@ class BuildTests(unittest.TestCase):
                     'usr/libexec/cm2012-net-probe', 'usr/libexec/cm2012-serial-transfer',
                     'etc/init.d/firewall', 'etc/init.d/sysntpd',
                     'usr/libexec/cm2012-network', 'etc/init.d/cm2012-network-guard',
+                    'usr/sbin/odhcp6c', 'usr/sbin/odhcpd', 'lib/netifd/dhcpv6.script',
+                    'lib/netifd/proto/dhcpv6.sh',
                     'lib/libc.so', 'lib/libgcc_s.so.1')}
         entries.update({'etc/config/cm2012': Entry(stat.S_IFREG | 0o600, b'config'),
             'usr/share/rpcd/ucode/cm2012': Entry(stat.S_IFREG | 0o644, b'rpc'),
@@ -199,7 +205,8 @@ class BuildTests(unittest.TestCase):
         incomplete.pop('sbin/fw3')
         with self.assertRaises(ValueError):
             module.validate_root(incomplete)
-        for required in ('sbin/netifd','usr/libexec/cm2012/netifd','usr/lib/cm2012-netlink-compat.so','usr/bin/setsid'):
+        for required in ('sbin/netifd','usr/libexec/cm2012/netifd','usr/lib/cm2012-netlink-compat.so','usr/bin/setsid',
+                         'usr/sbin/odhcp6c','usr/sbin/odhcpd','lib/netifd/proto/dhcpv6.sh','lib/netifd/dhcpv6.script'):
             incomplete = dict(entries)
             incomplete.pop(required)
             with self.subTest(required=required), self.assertRaises(ValueError):

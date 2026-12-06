@@ -1,9 +1,6 @@
-// Regression cases for durable recovery; fake I/O only, no router/network.
 'use strict';
-const fs=require('node:fs'),path=require('node:path');
-const source=fs.readFileSync(path.join(__dirname,'cm2012-proxy.cjs'),'utf8');
-const marker='const io=os(),svc=factory.create(io,lib);';
-const tests=String.raw`
+const assert=require('node:assert/strict');
+const {os,factory,lib,subscription}=require('./cm2012-proxy-harness.cjs');
 function setup(active=true){
  const io=os();io.files['/etc/config/cm2012_proxy']=JSON.stringify(io.settings);
  io.restore_config=()=>{Object.assign(io.settings,JSON.parse(io.files['/etc/config/cm2012_proxy']));return true;};
@@ -76,5 +73,3 @@ test('boot file recovery does not depend on firewall or core stop',()=>{
  io.run=run;svc.guard();assert.equal(io.exists(journal),false);assert.equal(svc.status().routing_ready,true);
 });
 console.log('PROXY_RECOVERY_CASES',passed,'passed',failed,'failed');if(failed)process.exitCode=1;
-`;
-new Function('require','__dirname',source.slice(0,source.indexOf(marker))+tests)(require,__dirname);

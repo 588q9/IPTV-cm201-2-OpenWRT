@@ -20,6 +20,52 @@ class Entry:
     minor: int = 0
 
 
+def _validate_link(name, link):
+    virtual = posixpath.normpath(posixpath.join(posixpath.dirname(name), link))
+    if virtual == '..' or virtual.startswith('../') or '\\' in link:
+        raise ValueError('根归档链接越界')
+
+
+def _complete_parents(result):
+    for name in list(result):
+        for parent in PurePosixPath(name).parents:
+            if str(parent) != '.':
+                result.setdefault(str(parent), Entry(stat.S_IFDIR | 0o755))
+    for name in result:
+        for parent in PurePosixPath(name).parents:
+            if str(parent) != '.' and not stat.S_ISDIR(result[str(parent)].mode):
+                raise ValueError('归档文件位于链接或普通文件之下：' + name)
+    return result
+
+
+def normalize_entries(entries) -> dict[str, Entry]:
+    """Apply the root tar writer/reader contract without encoding an archive."""
+    result = {}
+    for raw_name, entry in sorted(entries.items()):
+        name = safe_name(raw_name)
+        if name in ('', '.'):
+            continue
+        if name in result:
+            raise ValueError('归档路径重复：' + name)
+        mode = stat.S_IMODE(entry.mode)
+        payload, major, minor = b'', 0, 0
+        if stat.S_ISDIR(entry.mode):
+            mode |= stat.S_IFDIR
+        elif stat.S_ISLNK(entry.mode):
+            _validate_link(name, entry.data.decode())
+            mode |= stat.S_IFLNK
+            payload = entry.data
+        elif stat.S_ISCHR(entry.mode) or stat.S_ISBLK(entry.mode):
+            mode |= stat.S_IFCHR if stat.S_ISCHR(entry.mode) else stat.S_IFBLK
+            major, minor = entry.major, entry.minor
+        else:
+            # tar_bytes emits regular files for entries without a special type.
+            mode |= stat.S_IFREG
+            payload = entry.data
+        result[name] = Entry(mode, payload, entry.uid, entry.gid, major, minor)
+    return _complete_parents(result)
+
+
 def read_tar_bytes(data):
     result = {}
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
@@ -35,9 +81,7 @@ def read_tar_bytes(data):
                 mode |= stat.S_IFDIR
             elif member.issym():
                 link = member.linkname
-                virtual = posixpath.normpath(posixpath.join(posixpath.dirname(name), link))
-                if virtual == '..' or virtual.startswith('../') or '\\' in link:
-                    raise ValueError('根归档链接越界')
+                _validate_link(name, link)
                 mode |= stat.S_IFLNK
                 payload = link.encode()
             elif member.isreg() or member.islnk():
@@ -54,15 +98,7 @@ def read_tar_bytes(data):
             else:
                 raise ValueError('根归档包含未支持的文件类型：' + name)
             result[name] = Entry(mode, payload, member.uid, member.gid, major, minor)
-    for name in list(result):
-        for parent in PurePosixPath(name).parents:
-            if str(parent) != '.':
-                result.setdefault(str(parent), Entry(stat.S_IFDIR | 0o755))
-    for name in result:
-        for parent in PurePosixPath(name).parents:
-            if str(parent) != '.' and not stat.S_ISDIR(result[str(parent)].mode):
-                raise ValueError('归档文件位于链接或普通文件之下：' + name)
-    return result
+    return _complete_parents(result)
 
 
 def tar_bytes(entries):

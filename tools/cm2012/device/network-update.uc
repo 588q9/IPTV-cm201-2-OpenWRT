@@ -1,5 +1,5 @@
 'use strict';
-import { readfile, open, lstat, readlink, mkdir, rmdir, chmod, rename, unlink, symlink } from 'fs';
+import { readfile, open, lstat, readlink, mkdir, rmdir, chmod, rename, unlink, symlink, lsdir } from 'fs';
 import { sha256 } from 'digest';
 
 const action = ARGV[0] || 'check', base = ARGV[1];
@@ -164,7 +164,75 @@ function manifest(directory) {
 }
 function idle() {
  if (lstat('/etc/cm2012-transaction') || lstat('/etc/cm2012-proxy-transaction') ||
-     lstat('/tmp/cm2012-wifi/pending')) fail('网络事务未结束，拒绝安装');
+     lstat('/tmp/cm2012-wifi/pending') || lstat('/tmp/cm2012-proxy/update') ||
+     lstat('/etc/cm2012-proxy/update-undo')) fail('网络或订阅事务未结束，拒绝更新');
+}
+function same_manifest(a,b) {
+ if (length(keys(a.files)) != length(keys(b.files))) return false;
+ for (let path, row in a.files) {
+  let saved_row = b.files[path];
+  if (!saved_row || !equal(row.before,saved_row.before) || !equal(row.after,saved_row.after)) return false;
+ }
+ return true;
+}
+function affects(m, pattern) {
+ for (let path in keys(m.files)) if (match(path,pattern)) return true;
+ return false;
+}
+function shared_runtime(m) {
+ return affects(m,/(^|\/)cm2012-(state-lib|process-lib|runtime|network-lib|ipv4-lib|uci-diff)\.uc$/);
+}
+function service_alive(service) {
+ let zero=sprintf('%c',0), processes=lsdir('/proc');
+ if (!processes) fail('无法检查服务进程，拒绝替换文件');
+ let commands=[];
+ if (service=='cm2012-mihomo') commands=['/usr/bin/mihomo'+zero+'-d'+zero+'/etc/cm2012-proxy'+zero+'-f'+zero+'/etc/cm2012-proxy/active.json'+zero];
+ if (service=='cm2012-proxy-guard') commands=['/bin/sh'+zero+'/usr/libexec/cm2012-proxy'+zero+'guard'+zero,'/usr/libexec/cm2012-proxy'+zero+'guard'+zero,'ucode'+zero+'/usr/libexec/cm2012-proxy-cli.uc'+zero+'guard'+zero,'/usr/bin/ucode'+zero+'/usr/libexec/cm2012-proxy-cli.uc'+zero+'guard'+zero];
+ if (service=='cm2012-tailscale') commands=['/usr/sbin/tailscaled'+zero+'--config=/var/run/cm2012-tailscale/daemon.json'+zero+'--state=/etc/tailscale/tailscaled.state'+zero+'--statedir=/etc/tailscale'+zero+'--socket=/var/run/tailscale/tailscaled.sock'+zero+'--tun=tailscale0'+zero+'--port=41641'+zero+'--no-logs-no-support'+zero];
+ if (service=='cm2012-ap') commands=['/bin/sh'+zero+'/usr/libexec/cm2012-wifi'+zero+'run'+zero,'/usr/libexec/cm2012-wifi'+zero+'run'+zero,'/usr/sbin/hostapd'+zero+'/tmp/cm2012-wifi/hostapd.conf'+zero,'/usr/sbin/wpa_supplicant'+zero+'-Dnl80211'+zero+'-iwlan0'+zero+'-c/tmp/cm2012-wifi/supplicant.conf'+zero];
+ if (service=='cm2012-remote-guard') commands=['/bin/sh'+zero+'/usr/libexec/cm2012-remote'+zero+'watch'+zero,'/usr/libexec/cm2012-remote'+zero+'watch'+zero,'/bin/sh'+zero+'/usr/libexec/cm2012-remote'+zero+'drain-locked'+zero,'/usr/libexec/cm2012-remote'+zero+'drain-locked'+zero,'ucode'+zero+'/usr/libexec/cm2012-runtime.uc'+zero+'remote-drain'+zero,'/usr/bin/ucode'+zero+'/usr/libexec/cm2012-runtime.uc'+zero+'remote-drain'+zero];
+ for (let pid in processes) {
+  if (!match(pid,/^[1-9][0-9]*$/)) continue;
+  let command=readfile('/proc/'+pid+'/cmdline');
+  for (let expected in commands) if (command==expected) {
+   let record=trim(readfile('/proc/'+pid+'/stat') || '');
+   if (!match(record,/^[0-9]+ \(.*\) Z /)) return true;
+  }
+ }
+ return false;
+}
+function maintenance(m) {
+ if (!shared_runtime(m) && !affects(m,/(^|\/)cm2012-(wifi|ap|ipv6[^/]*|remote|remote-guard)$/)) return;
+ if (lstat('/tmp/cm2012-wifi/ipv6.forward') ||
+     system('test "$(uci -q get cm2012.settings.ipv6_mode || echo off)" = off') != 0)
+  fail('请先关闭盒子 IPv6 并等待上联退出，再更新运行依赖');
+ for (let service in ['cm2012-ap','cm2012-remote-guard'])
+  if (lstat('/etc/init.d/'+service) && (system('/etc/init.d/'+service+' running >/dev/null 2>&1') == 0 || service_alive(service)))
+   fail('请通过有线管理或串口先停止 AP 与远端守卫，再更新或撤销运行依赖');
+}
+function wait_stopped(service) {
+ for (let attempt=0;attempt<50;attempt++) {
+  if (!service_alive(service)) return;
+  if (system('sleep 0.1') != 0) fail('无法等待服务进程退出');
+ }
+ fail('受影响服务进程尚未退出，保留文件和备份');
+}
+function stop_services(m,token) {
+ let services=[];
+ if (shared_runtime(m) || affects(m,/(^|\/)(cm2012-proxy[^/]*|cm2012-provider-cache[^/]*|cm2012-mihomo|mihomo|metacubexd)(\/|$)/))
+  services=['cm2012-proxy-guard','cm2012-mihomo'];
+ if (shared_runtime(m) || affects(m,/(^|\/)(cm2012-tailscale[^/]*|tailscale|tailscaled)(\/|$)/)) push(services,'cm2012-tailscale');
+ for (let service in services) {
+  if (!lstat('/etc/init.d/'+service)) continue;
+  let prefix='CM2012_NETWORK_UPDATE_LOCK=1 CM2012_NETWORK_UPDATE_TOKEN='+token+' ';
+  if (service=='cm2012-mihomo' && system(prefix+'/usr/libexec/cm2012-proxy suspend >/dev/null 2>&1') != 0)
+   fail('无法撤销代理接管，保留文件和备份');
+  if (service=='cm2012-tailscale' && system(prefix+'/usr/libexec/cm2012-tailscale clear >/dev/null 2>&1') != 0)
+   fail('无法撤销 Tailscale 规则，保留文件和备份');
+  if (system(prefix+'/etc/init.d/'+service+' stop >/dev/null 2>&1') != 0)
+   fail('无法停止受影响服务，保留文件和备份');
+  wait_stopped(service);
+ }
 }
 function verify(m,directory,rollback) {
  for (let path,row in m.files) {
@@ -191,23 +259,57 @@ if (!(action in ['check','install','rollback'])) fail('只支持 check/install/r
 try { policy = json(readfile(base + '/update-policy.json')); } catch(e) { fail('更新政策不可读'); }
 if (policy?.version != 1) fail('更新政策版本非法');
 idle();
-const writer_lock='/tmp/cm2012-wifi/apply.lock';
+// Self-contained copy of the shared writer protocol; exercised by the same contract.
+function valid(owner,token) {
+ return !!match(owner || '',/^(network|tailscale|proxy|update|ipv6|remote)$/) &&
+        !!match(token || '',/^[a-f0-9-]{36}$/);
+}
+function writer_factory(io) {
+ const path='/tmp/cm2012-wifi/apply.lock';
+ function record() {try {return json(io.read(path+'/owner') || 'null');}catch(error){return null;}}
+ function held_by(owner,token) {
+  let current=record();
+  return valid(owner,token) && current?.owner==owner && current?.token==token;
+ }
+ function release(handle) {
+  if (!handle || !held_by(handle.owner,handle.token)) return false;
+  let entries=io.list(path);
+  if (!entries || length(entries)!=1 || entries[0]!='owner') return false;
+  return io.unlink(path+'/owner') && io.rmdir(path);
+ }
+ function acquire(owner,token) {
+  if (!valid(owner,token)) return null;
+  io.mkdir('/tmp/cm2012-wifi');
+  if (!io.mkdir(path)) return null;
+  let handle={owner,token};
+  try {io.write(path+'/owner',sprintf('%J',handle));}
+  catch(error) {io.unlink(path+'/owner');io.rmdir(path);die(error?.message || 'Lock publication failed');}
+  return handle;
+ }
+ function inherited(token) {return held_by('update',token);}
+ return {acquire,release,held_by,inherited};
+}
+const writer=writer_factory({read:readfile,list:lsdir,unlink,rmdir,
+ mkdir:function(p){return mkdir(p,0700);},write:function(p,v){write(p,v,0600);}});
+let writer_handle=null;
 let locked=false;
 if (action != 'check') {
  mkdir('/tmp/cm2012-wifi',0700);
- if (!mkdir(writer_lock,0700)) fail('网络配置操作忙，拒绝安装');
+ writer_handle=writer.acquire('update',trim(readfile('/proc/sys/kernel/random/uuid') || ''));
+ if (!writer_handle) fail('网络配置操作忙，拒绝安装');
  locked=true;
 }
 try {
 idle();
 if (action == 'rollback') {
  let m = manifest(saved);
+ if (!same_manifest(manifest(base),m)) fail('输入清单与当前回退槽不匹配');
  if (!lstat(saved + '/prepared')) fail('备份尚未完成，不能自动撤销');
+ if (m.files['usr/libexec/cm2012-wifi'] && (lstat('/tmp/cm2012-wifi/ipv6.forward') ||
+     system('test "$(uci -q get cm2012.settings.ipv6_mode || echo off)" = off') != 0))
+  fail('请先关闭盒子 IPv6 并等待上联退出，再撤销程序文件');
  verify(m,saved,true);
- // Stop only the newly installed services, before changing their executables.
- for (let service in ['cm2012-proxy-guard','cm2012-mihomo','cm2012-tailscale'])
-  if (lstat('/etc/init.d/' + service) && system('CM2012_NETWORK_UPDATE_LOCK=1 /etc/init.d/' + service + ' stop >/dev/null 2>&1') != 0)
-   fail('无法停止新增服务，保留文件和备份');
+ maintenance(m);stop_services(m,writer_handle.token);
  for (let path,row in m.files) {
   if (equal(info('/' + path),row.before)) continue;
   if (!row.before) { if (!unlink('/' + path)) fail('移除更新文件失败'); }
@@ -216,11 +318,14 @@ if (action == 'rollback') {
  write(saved + '/rolled-back','1\n',0600);
  system('sync');
  print('网络增量已撤销；备份保留在 ' + saved + '\n');
+ if (shared_runtime(m) || affects(m,/(^|\/)cm2012-(wifi|ap)$/))
+  print('程序文件已恢复；请在释放更新锁后启动 AP/远端守卫并核对运行态，或在维护窗口重启设备。\n');
 } else {
  let m = manifest(base);
  verify(m,base,false);
  if (action == 'check') { print('CM2012_NETWORK_UPDATE_CHECK_OK\n'); exit(0); }
  if (lstat(saved)) fail('已有增量备份，请先处理上一轮更新');
+ maintenance(m);stop_services(m,writer_handle.token);
  if (!mkdir(saved,0700)) fail('无法创建持久备份');
  write(saved + '/update.json',sprintf('%J',m),0600);
  for (let path,row in m.files) {
@@ -236,10 +341,10 @@ if (action == 'rollback') {
  print('CM2012_NETWORK_UPDATE_INSTALLED_DISABLED\n');
 }
 } catch(e) {
- if (locked) rmdir(writer_lock);
+ if (locked) writer.release(writer_handle);
  die(e);
 }
-if (locked && !rmdir(writer_lock)) fail('无法释放安装锁');
+if (locked && !writer.release(writer_handle)) fail('无法释放安装锁');
 if (action == 'install' && lstat('/etc/init.d/cm2012-proxy-guard')) {
  if (system('/etc/init.d/cm2012-proxy-guard start >/dev/null 2>&1') != 0)
   fail('文件已安装，守卫未能启动；请保持代理停用并修复');
